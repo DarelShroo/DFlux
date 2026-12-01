@@ -306,15 +306,38 @@ fn test_nofile_limit_and_safe_concurrency_calculation() {
 }
 
 #[test]
-fn test_systemd_stops_interception_after_unexpected_exit() {
+fn test_systemd_owns_single_post_exit_rollback() {
     let unit = include_str!("../systemd/dflux.service");
+    let main = include_str!("../src/main.rs");
     let (unit_section, service_section) = unit.split_once("[Service]").unwrap();
     assert!(unit_section.contains("StartLimitIntervalSec=60s"));
     assert!(unit_section.contains("StartLimitBurst=5"));
     assert!(!service_section.contains("StartLimitIntervalSec="));
     assert!(!service_section.contains("LimitNOFILESoft="));
+    assert!(service_section.contains("Environment=DFLUX_PRESERVE_IP_FORWARD=1"));
+    assert!(service_section.contains("Environment=DFLUX_SYSTEMD_ROLLBACK=1"));
+    assert!(service_section.contains("KillSignal=SIGTERM"));
+    assert_eq!(
+        service_section
+            .lines()
+            .filter(|line| line.starts_with("ExecStop="))
+            .count(),
+        0
+    );
+    assert_eq!(
+        service_section
+            .lines()
+            .filter(|line| line.starts_with("ExecStopPost="))
+            .count(),
+        1
+    );
     assert!(unit.contains("WatchdogSec=15s"));
-    assert!(unit.contains("ExecStopPost=/usr/local/bin/dflux rollback"));
+    assert!(unit.contains("ExecStopPost=/usr/local/bin/dflux rollback --direct-iface eth0"));
+    assert_eq!(
+        main.matches("routing_engine.stop()?").count(),
+        1,
+        "only the explicit rollback command should stop routing directly"
+    );
 }
 
 #[tokio::test]

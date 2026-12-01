@@ -187,21 +187,29 @@ async fn main() -> anyhow::Result<()> {
                     }
                     _ = rx.recv() => {
                         systemd_notify::notify_stopping();
-                        println!("Received shutdown signal. RoutingEngine Drop will clean up.");
-                        routing_engine.stop()?;
+                        println!("Received shutdown signal. Gateway is stopping.");
                     }
                     _ = terminate_signal.recv() => {
                         systemd_notify::notify_stopping();
-                        println!("Received SIGTERM. Stopping gateway and restoring direct routing.");
-                        routing_engine.stop()?;
+                        println!("Received SIGTERM. Gateway is stopping.");
                     }
                 }
             }
         }
-        Commands::Rollback { restore_sysctls } => {
+        Commands::Rollback {
+            restore_sysctls,
+            direct_iface,
+        } => {
             println!("Manually rolling back DFlux routing rules...");
-            let mut routing_engine =
-                RoutingEngine::new(12345, "".to_string(), None, "".to_string());
+            let config = DFluxConfig::default();
+            let mut routing_engine = RoutingEngine::new(
+                config.gateway.port,
+                direct_iface
+                    .clone()
+                    .unwrap_or(config.egress.direct_interface),
+                None,
+                config.gateway.exclude_subnets,
+            );
             routing_engine.preserve_ip_forward = !*restore_sysctls;
             routing_engine.stop()?;
         }

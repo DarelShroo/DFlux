@@ -595,6 +595,7 @@ fn test_state_file_roundtrip_partial_state_and_absent_cleanup() {
         ip_forward_original: None,
         send_redirects_original: None,
         direct_interface: String::new(),
+        exclude_subnets: "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8".into(),
         remote_interface: None,
         direct_send_redirects_original: None,
         remote_send_redirects_original: None,
@@ -668,8 +669,12 @@ fn test_gateway_nft_rules_contain_forward_conntrack_and_masquerade() {
     // Verify Postrouting NAT & Masquerade
     assert!(rules_direct.contains("chain postrouting"));
     assert!(rules_direct.contains("ip daddr { 10.0.0.0/8, 192.168.0.0/16 } return"));
-    assert!(rules_direct.contains("oifname \"eth0\" masquerade"));
-    assert!(!rules_direct.contains("oifname \"wg0\" masquerade"));
+    assert!(!rules_direct.contains("oifname \"eth0\" masquerade"));
+    let fail_open_direct = engine_direct.generate_fail_open_rules().unwrap().unwrap();
+    assert!(fail_open_direct.contains("table ip dflux_failopen"));
+    assert!(fail_open_direct.contains("ip daddr { 10.0.0.0/8, 192.168.0.0/16 } return"));
+    assert!(fail_open_direct.contains("oifname \"eth0\" counter masquerade"));
+    assert!(fail_open_direct.contains("dflux fail-open direct NAT"));
 
     // Verify absence of application-specific hardcodes (generic gateway compliance)
     assert!(
@@ -686,9 +691,16 @@ fn test_gateway_nft_rules_contain_forward_conntrack_and_masquerade() {
     );
     let rules_dual = engine_dual.generate_nft_rules();
 
-    // Verify Masquerade on both interfaces
-    assert!(rules_dual.contains("oifname \"eth0\" masquerade"));
+    // The direct NAT path is separate and remains active during rollback.
+    assert!(!rules_dual.contains("oifname \"eth0\" masquerade"));
     assert!(rules_dual.contains("oifname \"wg0\" masquerade"));
+    assert!(
+        engine_dual
+            .generate_fail_open_rules()
+            .unwrap()
+            .unwrap()
+            .contains("oifname \"eth0\"")
+    );
 
     // Verify MSS Clamping on VPN interface to prevent MTU blackholes
     assert!(rules_dual.contains("oifname \"wg0\" tcp flags syn tcp option maxseg size set 1380"));
@@ -697,6 +709,7 @@ fn test_gateway_nft_rules_contain_forward_conntrack_and_masquerade() {
     let engine_lo = RoutingEngine::new(12345, "lo".to_string(), None, "127.0.0.0/8".to_string());
     let rules_lo = engine_lo.generate_nft_rules();
     assert!(!rules_lo.contains("oifname \"lo\" masquerade"));
+    assert!(engine_lo.generate_fail_open_rules().unwrap().is_none());
 }
 
 #[test]
@@ -733,5 +746,9 @@ fn test_legacy_deployment_state_backward_compatibility() {
     assert_eq!(state.uuid, "legacy-uuid-5678");
     assert_eq!(state.ip_forward_original, None);
     assert_eq!(state.send_redirects_original, None);
+    assert_eq!(
+        state.exclude_subnets,
+        "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8"
+    );
     assert_eq!(state.conntrack_udp_timeout_stream_original, None);
 }

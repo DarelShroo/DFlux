@@ -29,6 +29,8 @@ pub struct DeploymentState {
     pub send_redirects_original: Option<String>,
     #[serde(default)]
     pub direct_interface: String,
+    #[serde(default = "default_exclude_subnets")]
+    pub exclude_subnets: String,
     #[serde(default)]
     pub remote_interface: Option<String>,
     #[serde(default)]
@@ -49,6 +51,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_exclude_subnets() -> String {
+    "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8".to_string()
+}
+
 /// Manages routing rules using nftables and policy routing with strict concurrency control,
 /// pre-validation, verified resource ownership, and conservative teardown.
 pub struct RoutingEngine {
@@ -63,6 +69,7 @@ pub struct RoutingEngine {
     created_route: AtomicBool,
     state_active: AtomicBool,
     pub preserve_ip_forward: bool,
+    defer_cleanup_to_systemd: bool,
 }
 
 impl RoutingEngine {
@@ -91,6 +98,8 @@ impl RoutingEngine {
         let preserve_ip_forward = std::env::var("DFLUX_PRESERVE_IP_FORWARD")
             .map(|v| v.trim() != "0" && v.trim().to_lowercase() != "false")
             .unwrap_or(true);
+        let defer_cleanup_to_systemd =
+            std::env::var("DFLUX_SYSTEMD_ROLLBACK").is_ok_and(|value| value.trim() == "1");
         Self {
             port,
             direct_iface,
@@ -103,6 +112,7 @@ impl RoutingEngine {
             created_route: AtomicBool::new(false),
             state_active: AtomicBool::new(false),
             preserve_ip_forward,
+            defer_cleanup_to_systemd,
         }
     }
 
@@ -142,6 +152,7 @@ impl RoutingEngine {
 
         // 2. Pre-inspection: Check for conflicting pre-existing resources
         self.check_preexisting_conflicts()?;
+        self.ensure_fail_open_rules_for(&self.direct_iface, &self.exclude_subnets)?;
 
         // 3. Initialize deployment state tracking.
         let uuid = format!(
@@ -166,6 +177,7 @@ impl RoutingEngine {
             ip_forward_original: None,
             send_redirects_original: None,
             direct_interface: self.direct_iface.clone(),
+            exclude_subnets: self.exclude_subnets.clone(),
             remote_interface: self.remote_iface.clone(),
             direct_send_redirects_original: None,
             remote_send_redirects_original: None,
@@ -266,6 +278,8 @@ impl RoutingEngine {
             self.generate_nft_rules(),
             self.generate_nft6_rules()
         );
+        state.nft_active = true;
+        self.save_state_atomic(&state)?;
 
         let mut child = Command::new("nft")
             .arg("-f")
@@ -281,30 +295,30 @@ impl RoutingEngine {
         let output = child.wait_with_output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let _ = self.stop();
+            self.rollback_after_start_failure();
             return Err(anyhow!("Failed to apply nftables rules: {}", stderr.trim()));
         }
 
         self.created_nft.store(true, Ordering::SeqCst);
-        state.nft_active = true;
-        self.save_state_atomic(&state)?;
 
         // 6. Step 2: Add policy routing rule with pref 32000
+        state.ip_rule_active = true;
+        self.save_state_atomic(&state)?;
         if let Err(e) = Self::run_cmd_checked(
             Command::new("ip").args([
                 "rule", "add", "fwmark", "1", "lookup", "100", "pref", "32000",
             ]),
             "Add policy routing rule (pref 32000)",
         ) {
-            let _ = self.stop();
+            self.rollback_after_start_failure();
             return Err(e);
         }
 
         self.created_rule.store(true, Ordering::SeqCst);
-        state.ip_rule_active = true;
-        self.save_state_atomic(&state)?;
 
         // 7. Step 3: Add local route in table 100
+        state.ip_route_active = true;
+        self.save_state_atomic(&state)?;
         if let Err(e) = Self::run_cmd_checked(
             Command::new("ip").args([
                 "route",
@@ -318,16 +332,23 @@ impl RoutingEngine {
             ]),
             "Add local route in table 100",
         ) {
-            let _ = self.stop();
+            self.rollback_after_start_failure();
             return Err(e);
         }
 
         self.created_route.store(true, Ordering::SeqCst);
-        state.ip_route_active = true;
-        self.save_state_atomic(&state)?;
 
         println!("Routing Engine rules applied successfully.");
         Ok(())
+    }
+
+    fn rollback_after_start_failure(&self) {
+        if self.defer_cleanup_to_systemd {
+            return;
+        }
+        if let Err(error) = self.stop() {
+            eprintln!("CRITICAL: DFlux startup rollback failed: {error}");
+        }
     }
 
     /// Generates structured nftables rules for IPv4 transparent gateway, forwarding, and NAT.
@@ -343,14 +364,6 @@ impl RoutingEngine {
                 postrouting_rem = format!("        oifname \"{rem_trimmed}\" masquerade\n");
             }
         }
-        let postrouting_dir = if self.direct_iface != "lo" && !self.direct_iface.trim().is_empty() {
-            format!(
-                "        oifname \"{}\" masquerade\n",
-                self.direct_iface.trim()
-            )
-        } else {
-            String::new()
-        };
 
         format!(
             r#"table ip dflux {{
@@ -379,14 +392,165 @@ impl RoutingEngine {
     chain postrouting {{
         type nat hook postrouting priority srcnat; policy accept;
         ip daddr {{ {exclude_subnets} }} return
-{postrouting_dir}{postrouting_rem}    }}
+{postrouting_rem}    }}
 }}"#,
             exclude_subnets = self.exclude_subnets,
             port = self.port,
             forward_mss = forward_mss,
-            postrouting_dir = postrouting_dir,
             postrouting_rem = postrouting_rem,
         )
+    }
+
+    pub fn generate_fail_open_rules(&self) -> Result<Option<String>> {
+        Self::generate_fail_open_rules_for(&self.direct_iface, &self.exclude_subnets)
+    }
+
+    fn generate_fail_open_rules_for(
+        direct_iface: &str,
+        exclude_subnets: &str,
+    ) -> Result<Option<String>> {
+        let interface = direct_iface.trim();
+        if interface.is_empty() || interface == "lo" {
+            return Ok(None);
+        }
+        if interface.len() > 15
+            || !interface
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(anyhow!(
+                "Invalid direct interface name for fail-open NAT: {interface:?}"
+            ));
+        }
+
+        let exclusions = exclude_subnets
+            .split(',')
+            .map(str::trim)
+            .map(|subnet| {
+                let Some((address, prefix)) = subnet.split_once('/') else {
+                    return Err(anyhow!("Invalid fail-open exclusion subnet: {subnet:?}"));
+                };
+                let address = address
+                    .parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| anyhow!("Invalid fail-open exclusion subnet: {subnet:?}"))?;
+                let prefix = prefix
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|prefix| *prefix <= 32)
+                    .ok_or_else(|| anyhow!("Invalid fail-open exclusion subnet: {subnet:?}"))?;
+                Ok(format!("{address}/{prefix}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if exclusions.is_empty() {
+            return Err(anyhow!(
+                "At least one IPv4 exclusion subnet is required for fail-open NAT"
+            ));
+        }
+        let exclusions = exclusions.join(", ");
+
+        Ok(Some(format!(
+            r#"table ip dflux_failopen {{
+    chain postrouting {{
+        type nat hook postrouting priority srcnat; policy accept;
+        ip daddr {{ {exclusions} }} return
+        oifname "{interface}" counter masquerade comment "dflux fail-open direct NAT"
+    }}
+}}"#
+        )))
+    }
+
+    fn ensure_fail_open_rules_for(&self, direct_iface: &str, exclude_subnets: &str) -> Result<()> {
+        let Some(rules) = Self::generate_fail_open_rules_for(direct_iface, exclude_subnets)? else {
+            return Ok(());
+        };
+        if Self::verify_fail_open_ownership_for(direct_iface, exclude_subnets)? {
+            return Ok(());
+        }
+
+        let mut child = Command::new("nft")
+            .arg("-f")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| anyhow!("Failed to start fail-open nftables setup: {error}"))?;
+        let write_result = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("Failed to open fail-open nftables input"))?
+            .write_all(rules.as_bytes());
+        if let Err(error) = write_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("Failed to send fail-open nftables rules: {error}"));
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "Failed to install fail-open nftables rules: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        if !Self::verify_fail_open_ownership_for(direct_iface, exclude_subnets)? {
+            return Err(anyhow!(
+                "Fail-open nftables table was not present after installation"
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_fail_open_ownership_for(direct_iface: &str, exclude_subnets: &str) -> Result<bool> {
+        let output = Command::new("nft")
+            .args(["list", "table", "ip", "dflux_failopen"])
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if nft_table_missing(&stderr) {
+                return Ok(false);
+            }
+            return Err(anyhow!(
+                "Unable to inspect fail-open nftables table: {}",
+                stderr.trim()
+            ));
+        }
+
+        let expected = Self::generate_fail_open_rules_for(direct_iface, exclude_subnets)?
+            .ok_or_else(|| anyhow!("Fail-open table requires a direct interface"))?;
+        let expected_exclusion = expected
+            .lines()
+            .find(|line| line.trim_start().starts_with("ip daddr"))
+            .map(str::trim)
+            .ok_or_else(|| anyhow!("Generated fail-open rules lack an exclusion rule"))?;
+        let output = String::from_utf8_lossy(&output.stdout);
+        let expected_interface = format!("oifname \"{}\"", direct_iface.trim());
+        let expected_exclusions = nft_exclusion_set(expected_exclusion)
+            .ok_or_else(|| anyhow!("Generated fail-open exclusions are malformed"))?;
+        let actual_exclusions = output
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("ip daddr {"))
+            .and_then(nft_exclusion_set);
+        if output.contains("dflux fail-open direct NAT")
+            && output.contains(&expected_interface)
+            && output.contains("masquerade")
+            && actual_exclusions.as_ref() == Some(&expected_exclusions)
+            && output
+                .lines()
+                .filter(|line| line.contains("chain "))
+                .count()
+                == 1
+            && output
+                .lines()
+                .filter(|line| line.contains("dflux fail-open direct NAT"))
+                .count()
+                == 1
+        {
+            Ok(true)
+        } else {
+            Err(anyhow!(
+                "Refusing to use nftables table ip dflux_failopen: it is not the expected DFlux fail-open ruleset"
+            ))
+        }
     }
 
     /// Generates structured nftables rules for IPv6.
@@ -486,10 +650,16 @@ impl RoutingEngine {
     }
 
     /// Conservatively rolls back network resources created by DFlux.
-    /// Order: (1) Verify ownership, (2) Flush/delete nftables table, (3) Delete ip rule,
-    /// (4) Delete local route, (5) Restore sysctls, (6) Update state and remove state file when complete.
+    /// Order: (1) Ensure direct fail-open NAT, (2) verify ownership and remove DFlux nftables,
+    /// (3) delete policy routing, (4) restore sysctls, (5) remove state when cleanup is complete.
     pub fn stop(&self) -> Result<()> {
         println!("Stopping Routing Engine and reverting changes...");
+        let _rollback_lock = if self.lock_fd.is_none() && self.run_dir == Path::new(DEFAULT_RUN_DIR)
+        {
+            Some(self.acquire_lock_file()?)
+        } else {
+            None
+        };
         let state_file = self.run_dir.join("state.json");
         let mut loaded_state = match Self::read_state_file(&state_file) {
             Ok(state) => Some(state),
@@ -508,6 +678,27 @@ impl RoutingEngine {
         };
 
         let mut errors = Vec::new();
+
+        let direct_iface = loaded_state
+            .as_ref()
+            .map(|state| state.direct_interface.clone())
+            .filter(|interface| !interface.trim().is_empty())
+            .unwrap_or_else(|| self.direct_iface.clone());
+        let exclude_subnets = loaded_state
+            .as_ref()
+            .map(|state| state.exclude_subnets.as_str())
+            .filter(|subnets| !subnets.trim().is_empty())
+            .unwrap_or(&self.exclude_subnets);
+        let network_state_active = loaded_state
+            .as_ref()
+            .is_some_and(|state| state.nft_active || state.ip_rule_active || state.ip_route_active)
+            || self.created_nft.load(Ordering::SeqCst)
+            || self.created_rule.load(Ordering::SeqCst)
+            || self.created_route.load(Ordering::SeqCst);
+        if network_state_active || (loaded_state.is_none() && !self.direct_iface.trim().is_empty())
+        {
+            self.ensure_fail_open_rules_for(&direct_iface, exclude_subnets)?;
+        }
 
         // Remove the IPv4 and IPv6 tables independently; the IPv6 reject table
         // must not survive merely because the IPv4 table is already absent.
@@ -634,21 +825,23 @@ impl RoutingEngine {
 
         // Step 4: Restore sysctls if previously recorded
         if let Some(ref st) = loaded_state {
-            if let Some(ref orig_fwd) = st.ip_forward_original {
-                let should_preserve = self.preserve_ip_forward || st.preserve_ip_forward;
-                if !should_preserve && orig_fwd != "1" {
-                    if let Err(error) = Self::write_sysctl(
-                        "/proc/sys/net/ipv4/ip_forward",
-                        "net.ipv4.ip_forward",
-                        orig_fwd,
-                    ) {
-                        errors.push(format!("Restore net.ipv4.ip_forward: {error}"));
-                    }
-                } else {
-                    println!(
-                        "Preserving net.ipv4.ip_forward=1 to maintain LAN gateway connectivity."
-                    );
+            let should_preserve = self.preserve_ip_forward || st.preserve_ip_forward;
+            if should_preserve && (!st.direct_interface.trim().is_empty() || network_state_active) {
+                if let Err(error) =
+                    Self::write_sysctl("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward", "1")
+                {
+                    errors.push(format!("Preserve net.ipv4.ip_forward=1: {error}"));
                 }
+                println!("Preserving net.ipv4.ip_forward=1 to maintain LAN gateway connectivity.");
+            } else if let Some(ref orig_fwd) = st.ip_forward_original
+                && orig_fwd != "1"
+                && let Err(error) = Self::write_sysctl(
+                    "/proc/sys/net/ipv4/ip_forward",
+                    "net.ipv4.ip_forward",
+                    orig_fwd,
+                )
+            {
+                errors.push(format!("Restore net.ipv4.ip_forward: {error}"));
             }
             if let Some(ref orig_redir) = st.send_redirects_original
                 && let Err(error) = Self::write_sysctl(
@@ -721,6 +914,13 @@ impl RoutingEngine {
                     "Restore net.netfilter.nf_conntrack_udp_timeout_stream: {error}"
                 ));
             }
+        } else if self.preserve_ip_forward
+            && !direct_iface.trim().is_empty()
+            && direct_iface != "lo"
+            && let Err(error) =
+                Self::write_sysctl("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward", "1")
+        {
+            errors.push(format!("Preserve net.ipv4.ip_forward=1: {error}"));
         }
 
         // Step 5: If all resources are verified cleaned, remove state.json
@@ -750,6 +950,14 @@ impl RoutingEngine {
     /// Acquires an exclusive file lock on /run/dflux/dflux.lock to prevent concurrent instances.
     /// The lockfile is NEVER unlinked on completion to avoid race conditions.
     fn acquire_lock(&mut self) -> Result<()> {
+        let file = self.acquire_lock_file()?;
+        let fd = file.as_raw_fd();
+        std::mem::forget(file);
+        self.lock_fd = Some(fd);
+        Ok(())
+    }
+
+    fn acquire_lock_file(&self) -> Result<std::fs::File> {
         use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
@@ -807,10 +1015,7 @@ impl RoutingEngine {
             ));
         }
 
-        // Store open RawFd so it remains held for the lifetime of RoutingEngine
-        std::mem::forget(file);
-        self.lock_fd = Some(fd);
-        Ok(())
+        Ok(file)
     }
 
     /// Pre-installation check: aborts if conflicting network resources already exist.
@@ -1037,6 +1242,24 @@ fn nft_table_missing(stderr: &str) -> bool {
     message.contains("no such file") || message.contains("does not exist")
 }
 
+fn nft_exclusion_set(rule: &str) -> Option<Vec<String>> {
+    let (prefix, remainder) = rule.split_once('{')?;
+    if prefix.trim() != "ip daddr" {
+        return None;
+    }
+    let (entries, suffix) = remainder.split_once('}')?;
+    if suffix.trim() != "return" {
+        return None;
+    }
+    let mut entries = entries
+        .split(',')
+        .map(str::trim)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    entries.sort();
+    Some(entries)
+}
+
 /// Opens the fixed lock filename relative to the already validated directory descriptor.
 fn open_lockfile_at(dir_fd: RawFd) -> RawFd {
     let lock_name = std::ffi::CString::new("dflux.lock").expect("static lock filename");
@@ -1052,12 +1275,13 @@ fn open_lockfile_at(dir_fd: RawFd) -> RawFd {
 
 impl Drop for RoutingEngine {
     fn drop(&mut self) {
-        if (self.created_nft.load(Ordering::SeqCst)
+        let has_active_state = self.created_nft.load(Ordering::SeqCst)
             || self.created_rule.load(Ordering::SeqCst)
             || self.created_route.load(Ordering::SeqCst)
-            || self.state_active.load(Ordering::SeqCst))
-            && let Err(error) = self.stop()
-        {
+            || self.state_active.load(Ordering::SeqCst);
+        if self.defer_cleanup_to_systemd && has_active_state {
+            eprintln!("Routing cleanup deferred to systemd ExecStopPost.");
+        } else if has_active_state && let Err(error) = self.stop() {
             eprintln!("CRITICAL: DFlux routing cleanup failed during drop: {error}");
         }
         if let Some(fd) = self.lock_fd.take() {

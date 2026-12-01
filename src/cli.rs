@@ -59,6 +59,9 @@ pub enum Commands {
         /// Also restore original sysctl net.ipv4.ip_forward (Warning: may break LAN clients if host is their gateway)
         #[arg(long)]
         restore_sysctls: bool,
+        /// Direct interface to retain as a fail-open NAT path
+        #[arg(long)]
+        direct_iface: Option<String>,
     },
     /// Show buffered diagnostic events and optionally export them as JSON
     Diagnose {

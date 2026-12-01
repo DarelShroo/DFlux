@@ -11,6 +11,8 @@ StartLimitBurst=5
 Type=notify
 NotifyAccess=main
 EnvironmentFile=-/etc/dflux/dflux.env
+Environment=DFLUX_PRESERVE_IP_FORWARD=1
+Environment=DFLUX_SYSTEMD_ROLLBACK=1
 Environment=DFLUX_LOG_DIR=/var/log/dflux
 Environment=DFLUX_LOG_MAX_FILE_BYTES=10485760
 Environment=DFLUX_LOG_MAX_TOTAL_BYTES=104857600
@@ -19,10 +21,10 @@ ExecStart=/usr/local/bin/dflux mode enforce --direct-iface eth0
 Restart=on-failure
 RestartSec=3s
 WatchdogSec=15s
+KillSignal=SIGTERM
 LimitNOFILE=65536
 AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
-ExecStop=/usr/local/bin/dflux rollback
-ExecStopPost=/usr/local/bin/dflux rollback
+ExecStopPost=/usr/local/bin/dflux rollback --direct-iface eth0
 TimeoutStopSec=10s
 RuntimeDirectory=dflux
 RuntimeDirectoryMode=0700
