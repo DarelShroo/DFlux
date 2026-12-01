@@ -111,6 +111,8 @@ async fn main() -> anyhow::Result<()> {
                 let _ = ctrlc_tx.blocking_send(());
             })
             .expect("Error setting Ctrl-C handler");
+            let mut terminate_signal =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
             if mode_type == "observe" {
                 println!(
@@ -140,6 +142,9 @@ async fn main() -> anyhow::Result<()> {
                     _ = rx.recv() => {
                         println!("Received shutdown signal. Stopping proxy.");
                     }
+                    _ = terminate_signal.recv() => {
+                        println!("Received SIGTERM. Stopping proxy.");
+                    }
                 }
             } else if mode_type == "enforce" {
                 println!(
@@ -162,33 +167,9 @@ async fn main() -> anyhow::Result<()> {
                 // Notify systemd that service is ready
                 systemd_notify::notify_ready();
 
-                // Background watchdog supervisor task
-                let watchdog_secs = config.gateway.watchdog_secs.unwrap_or(15);
-                let watchdog_task = tokio::spawn(async move {
-                    let interval = std::time::Duration::from_secs((watchdog_secs / 2).max(1));
-                    let mut ticker = tokio::time::interval(interval);
-                    loop {
-                        ticker.tick().await;
-                        let open_fds = telemetry::get_open_fd_count();
-                        let (soft, _) = telemetry::get_fd_limits();
-                        // Suppress watchdog ping if open FDs exceed 95% of limit (starvation / deadlock)
-                        let healthy = soft == 0 || (open_fds as f64 / soft as f64) < 0.95;
-                        if healthy {
-                            systemd_notify::notify_watchdog();
-                        } else {
-                            tracing::warn!(
-                                open_fds,
-                                soft,
-                                "Watchdog ping suppressed: critical FD saturation"
-                            );
-                        }
-                    }
-                });
-
                 println!("Gateway is running. Press Ctrl-C to stop safely.");
                 tokio::select! {
                     res = gateway::run_gateway_with_listener(gateway_listener, state_manager, egress_mgr, config.gateway.clone()) => {
-                        watchdog_task.abort();
                         if let Err(e) = res {
                             eprintln!("Gateway fatal error: {}", e);
                             let mut fatal_event = observability::event(
@@ -205,9 +186,14 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     _ = rx.recv() => {
-                        watchdog_task.abort();
                         systemd_notify::notify_stopping();
                         println!("Received shutdown signal. RoutingEngine Drop will clean up.");
+                        routing_engine.stop()?;
+                    }
+                    _ = terminate_signal.recv() => {
+                        systemd_notify::notify_stopping();
+                        println!("Received SIGTERM. Stopping gateway and restoring direct routing.");
+                        routing_engine.stop()?;
                     }
                 }
             }
@@ -229,7 +215,23 @@ async fn main() -> anyhow::Result<()> {
                     "  Open FDs:             {} (soft limit: {}, hard limit: {}, {:.1}% used)",
                     snap.open_fds, snap.soft_fd_limit, snap.hard_fd_limit, snap.fd_utilization_pct
                 );
+                println!(
+                    "  Resident memory:      {}",
+                    snap.resident_memory_bytes
+                        .map(|bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0))
+                        .unwrap_or_else(|| "unavailable".into())
+                );
+                println!(
+                    "  Available memory:     {}",
+                    snap.available_memory_bytes
+                        .map(|bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0))
+                        .unwrap_or_else(|| "unavailable".into())
+                );
                 println!("  Active Connections:   {}", snap.active_connections);
+                println!(
+                    "  Connection Limit:     {}",
+                    telemetry::calculate_safe_max_connections(None)
+                );
                 println!("  Idle Connections:     {}", snap.idle_connections);
                 println!("  Half-closed Conns:    {}", snap.half_closed_connections);
                 println!("  Total Intercepted:    {}", snap.total_connections);

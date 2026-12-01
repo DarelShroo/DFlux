@@ -28,6 +28,18 @@ pub struct DeploymentState {
     #[serde(default)]
     pub send_redirects_original: Option<String>,
     #[serde(default)]
+    pub direct_interface: String,
+    #[serde(default)]
+    pub remote_interface: Option<String>,
+    #[serde(default)]
+    pub direct_send_redirects_original: Option<String>,
+    #[serde(default)]
+    pub remote_send_redirects_original: Option<String>,
+    #[serde(default)]
+    pub all_rp_filter_original: Option<String>,
+    #[serde(default)]
+    pub direct_rp_filter_original: Option<String>,
+    #[serde(default)]
     pub conntrack_udp_timeout_stream_original: Option<String>,
     #[serde(default = "default_true")]
     pub preserve_ip_forward: bool,
@@ -49,6 +61,7 @@ pub struct RoutingEngine {
     created_nft: AtomicBool,
     created_rule: AtomicBool,
     created_route: AtomicBool,
+    state_active: AtomicBool,
     pub preserve_ip_forward: bool,
 }
 
@@ -88,6 +101,7 @@ impl RoutingEngine {
             created_nft: AtomicBool::new(false),
             created_rule: AtomicBool::new(false),
             created_route: AtomicBool::new(false),
+            state_active: AtomicBool::new(false),
             preserve_ip_forward,
         }
     }
@@ -151,68 +165,90 @@ impl RoutingEngine {
             ip_route_active: false,
             ip_forward_original: None,
             send_redirects_original: None,
+            direct_interface: self.direct_iface.clone(),
+            remote_interface: self.remote_iface.clone(),
+            direct_send_redirects_original: None,
+            remote_send_redirects_original: None,
+            all_rp_filter_original: None,
+            direct_rp_filter_original: None,
             conntrack_udp_timeout_stream_original: None,
             preserve_ip_forward: self.preserve_ip_forward,
         };
 
         // 4. Configure kernel sysctls for transparent gateway forwarding
-        // Enable IPv4 forwarding so non-proxied (UDP, non-80/443 TCP, ICMP) traffic is routed
         let orig_fwd = Self::read_sysctl("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward");
-        if let Err(e) =
-            Self::write_sysctl("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward", "1")
-        {
-            eprintln!("Warning: failed to enable net.ipv4.ip_forward: {e}");
-        }
-        state.ip_forward_original = orig_fwd;
-
-        // Disable ICMP redirects to prevent asymmetric routing confusion and client socket resets
+        state.ip_forward_original = orig_fwd.clone();
         let orig_redir = Self::read_sysctl(
             "/proc/sys/net/ipv4/conf/all/send_redirects",
             "net.ipv4.conf.all.send_redirects",
         );
-        let _ = Self::write_sysctl(
-            "/proc/sys/net/ipv4/conf/all/send_redirects",
-            "net.ipv4.conf.all.send_redirects",
-            "0",
-        );
+        state.send_redirects_original = orig_redir.clone();
         let direct_redir_path = format!(
             "/proc/sys/net/ipv4/conf/{}/send_redirects",
             self.direct_iface
         );
         let direct_redir_name = format!("net.ipv4.conf.{}.send_redirects", self.direct_iface);
+        state.direct_send_redirects_original =
+            Self::read_sysctl(&direct_redir_path, &direct_redir_name);
+        if let Some(ref remote) = self.remote_iface {
+            let remote_redir_path = format!("/proc/sys/net/ipv4/conf/{remote}/send_redirects");
+            let remote_redir_name = format!("net.ipv4.conf.{remote}.send_redirects");
+            state.remote_send_redirects_original =
+                Self::read_sysctl(&remote_redir_path, &remote_redir_name);
+        }
+        state.all_rp_filter_original = Self::read_sysctl(
+            "/proc/sys/net/ipv4/conf/all/rp_filter",
+            "net.ipv4.conf.all.rp_filter",
+        );
+        let direct_rp_filter_path =
+            format!("/proc/sys/net/ipv4/conf/{}/rp_filter", self.direct_iface);
+        let direct_rp_filter_name = format!("net.ipv4.conf.{}.rp_filter", self.direct_iface);
+        state.direct_rp_filter_original =
+            Self::read_sysctl(&direct_rp_filter_path, &direct_rp_filter_name);
+        let orig_ct_udp = Self::read_sysctl(
+            "/proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream",
+            "net.netfilter.nf_conntrack_udp_timeout_stream",
+        );
+        if orig_ct_udp
+            .as_ref()
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|secs| secs < 180)
+        {
+            state.conntrack_udp_timeout_stream_original = orig_ct_udp.clone();
+        }
+        self.save_state_atomic(&state)?;
+        self.state_active.store(true, Ordering::SeqCst);
+
+        // Enable IPv4 forwarding so non-proxied (UDP, non-80/443 TCP, ICMP) traffic is routed
+        Self::write_sysctl("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward", "1")
+            .map_err(|error| anyhow!("Failed to enable required IPv4 forwarding: {error}"))?;
+
+        // Disable ICMP redirects to prevent asymmetric routing confusion and client socket resets
+        let _ = Self::write_sysctl(
+            "/proc/sys/net/ipv4/conf/all/send_redirects",
+            "net.ipv4.conf.all.send_redirects",
+            "0",
+        );
         let _ = Self::write_sysctl(&direct_redir_path, &direct_redir_name, "0");
         if let Some(ref rem) = self.remote_iface {
             let rem_redir_path = format!("/proc/sys/net/ipv4/conf/{}/send_redirects", rem);
             let rem_redir_name = format!("net.ipv4.conf.{}.send_redirects", rem);
             let _ = Self::write_sysctl(&rem_redir_path, &rem_redir_name, "0");
         }
-        state.send_redirects_original = orig_redir;
 
         // Ensure loose reverse-path filtering (rp_filter <= 2) so return packets are not dropped
-        if Self::read_sysctl(
-            "/proc/sys/net/ipv4/conf/all/rp_filter",
-            "net.ipv4.conf.all.rp_filter",
-        )
-        .as_deref()
-            == Some("1")
-        {
+        if state.all_rp_filter_original.as_deref() == Some("1") {
             let _ = Self::write_sysctl(
                 "/proc/sys/net/ipv4/conf/all/rp_filter",
                 "net.ipv4.conf.all.rp_filter",
                 "2",
             );
         }
-        let direct_rp_path = format!("/proc/sys/net/ipv4/conf/{}/rp_filter", self.direct_iface);
-        let direct_rp_name = format!("net.ipv4.conf.{}.rp_filter", self.direct_iface);
-        if Self::read_sysctl(&direct_rp_path, &direct_rp_name).as_deref() == Some("1") {
-            let _ = Self::write_sysctl(&direct_rp_path, &direct_rp_name, "2");
+        if state.direct_rp_filter_original.as_deref() == Some("1") {
+            let _ = Self::write_sysctl(&direct_rp_filter_path, &direct_rp_filter_name, "2");
         }
 
         // Optimize conntrack UDP stream timeout for reliable voice/video calls (minimum 180s)
-        let orig_ct_udp = Self::read_sysctl(
-            "/proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream",
-            "net.netfilter.nf_conntrack_udp_timeout_stream",
-        );
         if let Some(ref ct_val) = orig_ct_udp
             && let Ok(secs) = ct_val.parse::<u32>()
             && secs < 180
@@ -222,7 +258,6 @@ impl RoutingEngine {
                 "net.netfilter.nf_conntrack_udp_timeout_stream",
                 "180",
             );
-            state.conntrack_udp_timeout_stream_original = orig_ct_udp;
         }
 
         // 5. Step 1: Apply nftables tables (IPv4 and IPv6)
@@ -411,36 +446,103 @@ impl RoutingEngine {
         }
     }
 
+    fn cleanup_nft_tables_with(
+        should_remove: bool,
+        verify_v4: impl FnOnce() -> Result<bool>,
+        delete_v4: impl FnOnce() -> Result<()>,
+        verify_v6: impl FnOnce() -> Result<bool>,
+        delete_v6: impl FnOnce() -> Result<()>,
+    ) -> (bool, Vec<String>) {
+        fn cleanup_family(
+            family: &str,
+            verify: impl FnOnce() -> Result<bool>,
+            delete: impl FnOnce() -> Result<()>,
+            complete: &mut bool,
+            errors: &mut Vec<String>,
+        ) {
+            match verify() {
+                Ok(true) => {
+                    if let Err(error) = delete() {
+                        *complete = false;
+                        errors.push(format!("Delete {family} DFlux nftables table: {error}"));
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    *complete = false;
+                    errors.push(format!("Verify {family} DFlux nftables table: {error}"));
+                }
+            }
+        }
+
+        if !should_remove {
+            return (true, Vec::new());
+        }
+        let mut complete = true;
+        let mut errors = Vec::new();
+        cleanup_family("IPv4", verify_v4, delete_v4, &mut complete, &mut errors);
+        cleanup_family("IPv6", verify_v6, delete_v6, &mut complete, &mut errors);
+        (complete, errors)
+    }
+
     /// Conservatively rolls back network resources created by DFlux.
     /// Order: (1) Verify ownership, (2) Flush/delete nftables table, (3) Delete ip rule,
     /// (4) Delete local route, (5) Restore sysctls, (6) Update state and remove state file when complete.
     pub fn stop(&self) -> Result<()> {
         println!("Stopping Routing Engine and reverting changes...");
         let state_file = self.run_dir.join("state.json");
-        let mut loaded_state = Self::read_state_file(&state_file).ok();
+        let mut loaded_state = match Self::read_state_file(&state_file) {
+            Ok(state) => Some(state),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(error) => {
+                return Err(anyhow!(
+                    "Unable to read DFlux routing state for rollback: {error}"
+                ));
+            }
+        };
 
-        // Step 1: Remove nftables table ip dflux
+        let mut errors = Vec::new();
+
+        // Remove the IPv4 and IPv6 tables independently; the IPv6 reject table
+        // must not survive merely because the IPv4 table is already absent.
         let should_remove_nft = self.created_nft.load(Ordering::SeqCst)
             || loaded_state.as_ref().is_some_and(|s| s.nft_active);
-
-        if should_remove_nft && Self::verify_nft_ownership()? {
-            let res = Self::run_cmd_checked(
-                Command::new("nft").args(["delete", "table", "ip", "dflux"]),
-                "Delete nftables table ip dflux",
-            );
-            let v6_res = if Self::verify_nft6_ownership()? {
+        let (nft_cleanup_complete, nft_errors) = Self::cleanup_nft_tables_with(
+            should_remove_nft,
+            Self::verify_nft_ownership,
+            || {
+                Self::run_cmd_checked(
+                    Command::new("nft").args(["delete", "table", "ip", "dflux"]),
+                    "Delete nftables table ip dflux",
+                )
+                .map(|_| ())
+            },
+            Self::verify_nft6_ownership,
+            || {
                 Self::run_cmd_checked(
                     Command::new("nft").args(["delete", "table", "ip6", "dflux6"]),
                     "Delete nftables table ip6 dflux6",
                 )
-            } else {
-                Ok(String::new())
-            };
-            if res.is_ok() && v6_res.is_ok() {
-                self.created_nft.store(false, Ordering::SeqCst);
-                if let Some(ref mut st) = loaded_state {
-                    st.nft_active = false;
-                    let _ = Self::save_state_to_path(&state_file, st);
+                .map(|_| ())
+            },
+        );
+        errors.extend(nft_errors);
+        if nft_cleanup_complete {
+            self.created_nft.store(false, Ordering::SeqCst);
+            if let Some(ref mut state) = loaded_state
+                && state.nft_active
+            {
+                state.nft_active = false;
+                if let Err(error) = Self::save_state_to_path(&state_file, state) {
+                    errors.push(format!(
+                        "Save routing state after nftables cleanup: {error}"
+                    ));
                 }
             }
         }
@@ -449,18 +551,37 @@ impl RoutingEngine {
         let should_remove_rule = self.created_rule.load(Ordering::SeqCst)
             || loaded_state.as_ref().is_some_and(|s| s.ip_rule_active);
 
-        if should_remove_rule && Self::verify_ip_rule_ownership()? {
-            let res = Self::run_cmd_checked(
-                Command::new("ip").args([
-                    "rule", "del", "pref", "32000", "fwmark", "1", "lookup", "100",
-                ]),
-                "Delete ip rule (pref 32000)",
-            );
-            if res.is_ok() {
-                self.created_rule.store(false, Ordering::SeqCst);
-                if let Some(ref mut st) = loaded_state {
-                    st.ip_rule_active = false;
-                    let _ = Self::save_state_to_path(&state_file, st);
+        let rule_cleanup_complete = if should_remove_rule {
+            match Self::verify_ip_rule_ownership() {
+                Ok(true) => match Self::run_cmd_checked(
+                    Command::new("ip").args([
+                        "rule", "del", "pref", "32000", "fwmark", "1", "lookup", "100",
+                    ]),
+                    "Delete ip rule (pref 32000)",
+                ) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        errors.push(error.to_string());
+                        false
+                    }
+                },
+                Ok(false) => true,
+                Err(error) => {
+                    errors.push(format!("Verify DFlux ip rule: {error}"));
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if rule_cleanup_complete {
+            self.created_rule.store(false, Ordering::SeqCst);
+            if let Some(ref mut state) = loaded_state
+                && state.ip_rule_active
+            {
+                state.ip_rule_active = false;
+                if let Err(error) = Self::save_state_to_path(&state_file, state) {
+                    errors.push(format!("Save routing state after ip rule cleanup: {error}"));
                 }
             }
         }
@@ -469,25 +590,44 @@ impl RoutingEngine {
         let should_remove_route = self.created_route.load(Ordering::SeqCst)
             || loaded_state.as_ref().is_some_and(|s| s.ip_route_active);
 
-        if should_remove_route && Self::verify_ip_route_ownership()? {
-            let res = Self::run_cmd_checked(
-                Command::new("ip").args([
-                    "route",
-                    "del",
-                    "local",
-                    "0.0.0.0/0",
-                    "dev",
-                    "lo",
-                    "table",
-                    "100",
-                ]),
-                "Delete ip route in table 100",
-            );
-            if res.is_ok() {
-                self.created_route.store(false, Ordering::SeqCst);
-                if let Some(ref mut st) = loaded_state {
-                    st.ip_route_active = false;
-                    let _ = Self::save_state_to_path(&state_file, st);
+        let route_cleanup_complete = if should_remove_route {
+            match Self::verify_ip_route_ownership() {
+                Ok(true) => match Self::run_cmd_checked(
+                    Command::new("ip").args([
+                        "route",
+                        "del",
+                        "local",
+                        "0.0.0.0/0",
+                        "dev",
+                        "lo",
+                        "table",
+                        "100",
+                    ]),
+                    "Delete local route in table 100",
+                ) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        errors.push(error.to_string());
+                        false
+                    }
+                },
+                Ok(false) => true,
+                Err(error) => {
+                    errors.push(format!("Verify DFlux local route: {error}"));
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if route_cleanup_complete {
+            self.created_route.store(false, Ordering::SeqCst);
+            if let Some(ref mut state) = loaded_state
+                && state.ip_route_active
+            {
+                state.ip_route_active = false;
+                if let Err(error) = Self::save_state_to_path(&state_file, state) {
+                    errors.push(format!("Save routing state after route cleanup: {error}"));
                 }
             }
         }
@@ -497,37 +637,89 @@ impl RoutingEngine {
             if let Some(ref orig_fwd) = st.ip_forward_original {
                 let should_preserve = self.preserve_ip_forward || st.preserve_ip_forward;
                 if !should_preserve && orig_fwd != "1" {
-                    let _ = Self::write_sysctl(
+                    if let Err(error) = Self::write_sysctl(
                         "/proc/sys/net/ipv4/ip_forward",
                         "net.ipv4.ip_forward",
                         orig_fwd,
-                    );
+                    ) {
+                        errors.push(format!("Restore net.ipv4.ip_forward: {error}"));
+                    }
                 } else {
                     println!(
                         "Preserving net.ipv4.ip_forward=1 to maintain LAN gateway connectivity."
                     );
                 }
             }
-            if let Some(ref orig_redir) = st.send_redirects_original {
-                let _ = Self::write_sysctl(
+            if let Some(ref orig_redir) = st.send_redirects_original
+                && let Err(error) = Self::write_sysctl(
                     "/proc/sys/net/ipv4/conf/all/send_redirects",
                     "net.ipv4.conf.all.send_redirects",
                     orig_redir,
-                );
-                let direct_redir_path = format!(
+                )
+            {
+                errors.push(format!("Restore net.ipv4.conf.all.send_redirects: {error}"));
+            }
+            if let Some(ref original) = st.direct_send_redirects_original {
+                if !st.direct_interface.is_empty() {
+                    let path = format!(
+                        "/proc/sys/net/ipv4/conf/{}/send_redirects",
+                        st.direct_interface
+                    );
+                    let name = format!("net.ipv4.conf.{}.send_redirects", st.direct_interface);
+                    if let Err(error) = Self::write_sysctl(&path, &name, original) {
+                        errors.push(format!("Restore {name}: {error}"));
+                    }
+                }
+            } else if let Some(ref original) = st.send_redirects_original
+                && !self.direct_iface.is_empty()
+            {
+                let path = format!(
                     "/proc/sys/net/ipv4/conf/{}/send_redirects",
                     self.direct_iface
                 );
-                let direct_redir_name =
-                    format!("net.ipv4.conf.{}.send_redirects", self.direct_iface);
-                let _ = Self::write_sysctl(&direct_redir_path, &direct_redir_name, orig_redir);
+                let name = format!("net.ipv4.conf.{}.send_redirects", self.direct_iface);
+                if let Err(error) = Self::write_sysctl(&path, &name, original) {
+                    errors.push(format!("Restore {name}: {error}"));
+                }
             }
-            if let Some(ref orig_ct) = st.conntrack_udp_timeout_stream_original {
-                let _ = Self::write_sysctl(
+            if let (Some(interface), Some(original)) = (
+                st.remote_interface.as_ref(),
+                st.remote_send_redirects_original.as_ref(),
+            ) {
+                let path = format!("/proc/sys/net/ipv4/conf/{interface}/send_redirects");
+                let name = format!("net.ipv4.conf.{interface}.send_redirects");
+                if let Err(error) = Self::write_sysctl(&path, &name, original) {
+                    errors.push(format!("Restore {name}: {error}"));
+                }
+            }
+            if let Some(ref original) = st.all_rp_filter_original
+                && let Err(error) = Self::write_sysctl(
+                    "/proc/sys/net/ipv4/conf/all/rp_filter",
+                    "net.ipv4.conf.all.rp_filter",
+                    original,
+                )
+            {
+                errors.push(format!("Restore net.ipv4.conf.all.rp_filter: {error}"));
+            }
+            if let Some(ref original) = st.direct_rp_filter_original
+                && !st.direct_interface.is_empty()
+            {
+                let path = format!("/proc/sys/net/ipv4/conf/{}/rp_filter", st.direct_interface);
+                let name = format!("net.ipv4.conf.{}.rp_filter", st.direct_interface);
+                if let Err(error) = Self::write_sysctl(&path, &name, original) {
+                    errors.push(format!("Restore {name}: {error}"));
+                }
+            }
+            if let Some(ref orig_ct) = st.conntrack_udp_timeout_stream_original
+                && let Err(error) = Self::write_sysctl(
                     "/proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream",
                     "net.netfilter.nf_conntrack_udp_timeout_stream",
                     orig_ct,
-                );
+                )
+            {
+                errors.push(format!(
+                    "Restore net.netfilter.nf_conntrack_udp_timeout_stream: {error}"
+                ));
             }
         }
 
@@ -536,8 +728,19 @@ impl RoutingEngine {
             && !st.nft_active
             && !st.ip_rule_active
             && !st.ip_route_active
+            && let Err(error) = fs::remove_file(&state_file)
+            && error.kind() != std::io::ErrorKind::NotFound
         {
-            let _ = fs::remove_file(&state_file);
+            errors.push(format!("Remove DFlux routing state: {error}"));
+        }
+        if !state_file.exists() {
+            self.state_active.store(false, Ordering::SeqCst);
+        }
+        if !errors.is_empty() {
+            return Err(anyhow!(
+                "Routing rollback incomplete: {}",
+                errors.join("; ")
+            ));
         }
 
         println!("Routing Engine stopped.");
@@ -684,15 +887,23 @@ impl RoutingEngine {
             .args(["list", "table", "ip", "dflux"])
             .output()?;
         if !output.status.success() {
-            return Ok(false); // Table doesn't exist
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if nft_table_missing(&stderr) {
+                return Ok(false);
+            }
+            return Err(anyhow!(
+                "Unable to inspect nftables table ip dflux: {}",
+                stderr.trim()
+            ));
         }
         let out_str = String::from_utf8_lossy(&output.stdout);
         // Table must contain dflux markers
         if out_str.contains("0x4446") || out_str.contains("tproxy to") {
             Ok(true)
         } else {
-            eprintln!("Refusing to delete 'table ip dflux': table does not match DFlux signature");
-            Ok(false)
+            Err(anyhow!(
+                "Refusing to delete 'table ip dflux': table does not match DFlux signature"
+            ))
         }
     }
 
@@ -701,16 +912,22 @@ impl RoutingEngine {
             .args(["list", "table", "ip6", "dflux6"])
             .output()?;
         if !output.status.success() {
-            return Ok(false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if nft_table_missing(&stderr) {
+                return Ok(false);
+            }
+            return Err(anyhow!(
+                "Unable to inspect nftables table ip6 dflux6: {}",
+                stderr.trim()
+            ));
         }
         let text = String::from_utf8_lossy(&output.stdout);
         if text.contains("reject") && text.contains("dflux6") {
             Ok(true)
         } else {
-            eprintln!(
+            Err(anyhow!(
                 "Refusing to delete 'table ip6 dflux6': table does not match DFlux signature"
-            );
-            Ok(false)
+            ))
         }
     }
 
@@ -720,17 +937,21 @@ impl RoutingEngine {
             .args(["rule", "show", "pref", "32000"])
             .output()?;
         if !output.status.success() {
-            return Ok(false);
+            return Err(anyhow!(
+                "Unable to inspect ip rule pref 32000: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
         let out_str = String::from_utf8_lossy(&output.stdout);
         if out_str.contains("fwmark 0x1 lookup 100") || out_str.contains("fwmark 1 lookup 100") {
             Ok(true)
+        } else if out_str.trim().is_empty() {
+            Ok(false)
         } else {
-            eprintln!(
+            Err(anyhow!(
                 "Refusing to delete ip rule at pref 32000: parameters do not match DFlux ('{}')",
                 out_str.trim()
-            );
-            Ok(false)
+            ))
         }
     }
 
@@ -740,17 +961,21 @@ impl RoutingEngine {
             .args(["route", "show", "table", "100"])
             .output()?;
         if !output.status.success() {
-            return Ok(false);
+            return Err(anyhow!(
+                "Unable to inspect route table 100: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
         let out_str = String::from_utf8_lossy(&output.stdout);
         if out_str.contains("local default dev lo") || out_str.contains("local 0.0.0.0/0 dev lo") {
             Ok(true)
+        } else if out_str.trim().is_empty() {
+            Ok(false)
         } else {
-            eprintln!(
+            Err(anyhow!(
                 "Refusing to delete route in table 100: route does not match DFlux ('{}')",
                 out_str.trim()
-            );
-            Ok(false)
+            ))
         }
     }
 
@@ -807,6 +1032,11 @@ impl RoutingEngine {
     }
 }
 
+fn nft_table_missing(stderr: &str) -> bool {
+    let message = stderr.to_ascii_lowercase();
+    message.contains("no such file") || message.contains("does not exist")
+}
+
 /// Opens the fixed lock filename relative to the already validated directory descriptor.
 fn open_lockfile_at(dir_fd: RawFd) -> RawFd {
     let lock_name = std::ffi::CString::new("dflux.lock").expect("static lock filename");
@@ -822,11 +1052,13 @@ fn open_lockfile_at(dir_fd: RawFd) -> RawFd {
 
 impl Drop for RoutingEngine {
     fn drop(&mut self) {
-        if self.created_nft.load(Ordering::SeqCst)
+        if (self.created_nft.load(Ordering::SeqCst)
             || self.created_rule.load(Ordering::SeqCst)
             || self.created_route.load(Ordering::SeqCst)
+            || self.state_active.load(Ordering::SeqCst))
+            && let Err(error) = self.stop()
         {
-            let _ = self.stop();
+            eprintln!("CRITICAL: DFlux routing cleanup failed during drop: {error}");
         }
         if let Some(fd) = self.lock_fd.take() {
             unsafe {
@@ -856,6 +1088,44 @@ mod lockfile_tests {
 
     fn engine(dir: &Path) -> RoutingEngine {
         RoutingEngine::new_with_run_dir(12345, "lo".into(), None, "127.0.0.0/8".into(), dir.into())
+    }
+
+    #[test]
+    fn rollback_checks_ipv6_table_when_ipv4_table_is_absent() {
+        let ipv6_deleted = std::cell::Cell::new(false);
+        let (complete, errors) = RoutingEngine::cleanup_nft_tables_with(
+            true,
+            || Ok(false),
+            || panic!("IPv4 table is absent"),
+            || Ok(true),
+            || {
+                ipv6_deleted.set(true);
+                Ok(())
+            },
+        );
+
+        assert!(complete);
+        assert!(errors.is_empty());
+        assert!(ipv6_deleted.get());
+    }
+
+    #[test]
+    fn rollback_attempts_ipv6_cleanup_after_ipv4_delete_error() {
+        let ipv6_deleted = std::cell::Cell::new(false);
+        let (complete, errors) = RoutingEngine::cleanup_nft_tables_with(
+            true,
+            || Ok(true),
+            || Err(anyhow!("simulated IPv4 deletion failure")),
+            || Ok(true),
+            || {
+                ipv6_deleted.set(true);
+                Ok(())
+            },
+        );
+
+        assert!(!complete);
+        assert_eq!(errors.len(), 1);
+        assert!(ipv6_deleted.get());
     }
 
     #[test]

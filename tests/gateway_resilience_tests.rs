@@ -295,13 +295,26 @@ fn test_nofile_limit_and_safe_concurrency_calculation() {
     assert!(hard >= soft);
 
     let calculated = telemetry::calculate_safe_max_connections(None);
-    // Must be at least 10 and no more than (soft - 128) / 2
+    // Must be positive and no more than the FD-backed limit.
     let expected_max = (soft as usize).saturating_sub(128) / 2;
-    assert!(calculated <= expected_max.max(10));
+    assert!(calculated > 0);
+    assert!(calculated <= expected_max.max(1));
 
     // Test explicit override bounded by safe max
     let explicit_low = telemetry::calculate_safe_max_connections(Some(50));
-    assert_eq!(explicit_low, 50.min(expected_max.max(10)));
+    assert_eq!(explicit_low, 50.min(calculated));
+}
+
+#[test]
+fn test_systemd_stops_interception_after_unexpected_exit() {
+    let unit = include_str!("../systemd/dflux.service");
+    let (unit_section, service_section) = unit.split_once("[Service]").unwrap();
+    assert!(unit_section.contains("StartLimitIntervalSec=60s"));
+    assert!(unit_section.contains("StartLimitBurst=5"));
+    assert!(!service_section.contains("StartLimitIntervalSec="));
+    assert!(!service_section.contains("LimitNOFILESoft="));
+    assert!(unit.contains("WatchdogSec=15s"));
+    assert!(unit.contains("ExecStopPost=/usr/local/bin/dflux rollback"));
 }
 
 #[tokio::test]

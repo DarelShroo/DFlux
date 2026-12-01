@@ -594,6 +594,12 @@ fn test_state_file_roundtrip_partial_state_and_absent_cleanup() {
         ip_route_active: false,
         ip_forward_original: None,
         send_redirects_original: None,
+        direct_interface: String::new(),
+        remote_interface: None,
+        direct_send_redirects_original: None,
+        remote_send_redirects_original: None,
+        all_rp_filter_original: None,
+        direct_rp_filter_original: None,
         conntrack_udp_timeout_stream_original: None,
         preserve_ip_forward: true,
     };

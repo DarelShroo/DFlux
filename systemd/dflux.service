@@ -4,6 +4,9 @@ Documentation=https://github.com/dflux/dflux
 After=network-online.target network.target systemd-networkd.service
 Wants=network-online.target
 
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
 [Service]
 Type=notify
 NotifyAccess=main
@@ -15,13 +18,11 @@ Environment=DFLUX_LOG_BUFFER_CAPACITY=2048
 ExecStart=/usr/local/bin/dflux mode enforce --direct-iface eth0
 Restart=on-failure
 RestartSec=3s
-StartLimitIntervalSec=60s
-StartLimitBurst=5
 WatchdogSec=15s
 LimitNOFILE=65536
-LimitNOFILESoft=65536
 AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
 ExecStop=/usr/local/bin/dflux rollback
+ExecStopPost=/usr/local/bin/dflux rollback
 TimeoutStopSec=10s
 RuntimeDirectory=dflux
 RuntimeDirectoryMode=0700

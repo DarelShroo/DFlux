@@ -4,6 +4,7 @@ pub mod inspector;
 use crate::egress::EgressManager;
 use crate::observability::{self, Level};
 use crate::state::{Decision, StateManager};
+use crate::systemd_notify;
 use crate::telemetry;
 use anyhow::Result;
 use std::future::Future;
@@ -101,9 +102,35 @@ pub async fn run_gateway_with_listener(
     let mut backoff = Duration::from_millis(25);
     let mut consecutive_emfile = 0u32;
     let mut emfile_start: Option<Instant> = None;
+    let watchdog_usec = std::env::var("WATCHDOG_USEC")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    let watchdog_interval = watchdog_usec
+        .map(|usec| Duration::from_micros((usec / 3).max(1)))
+        .unwrap_or_else(|| Duration::from_secs((config.watchdog_secs.unwrap_or(15) / 3).max(1)));
+    let mut watchdog = tokio::time::interval(watchdog_interval);
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let (stream, peer_addr) = match listener.accept().await {
+        let accept_result = tokio::select! {
+            biased;
+            _ = watchdog.tick() => {
+                let open_fds = telemetry::get_open_fd_count();
+                let (soft, _) = telemetry::get_fd_limits();
+                if soft == 0 || (open_fds as f64 / soft as f64) < 0.95 {
+                    systemd_notify::notify_watchdog();
+                } else {
+                    tracing::warn!(
+                        open_fds,
+                        soft,
+                        "Watchdog ping suppressed: critical FD saturation"
+                    );
+                }
+                continue;
+            }
+            result = listener.accept() => result,
+        };
+        let (stream, peer_addr) = match accept_result {
             Ok(conn) => {
                 backoff = Duration::from_millis(25);
                 consecutive_emfile = 0;

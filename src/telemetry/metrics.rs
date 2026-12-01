@@ -3,6 +3,12 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+const FD_RESERVE: usize = 128;
+const MAX_CONNECTIONS: usize = 10_000;
+const MEMORY_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+const MEMORY_PER_CONNECTION_BYTES: u64 = 1024 * 1024;
+const FALLBACK_MEMORY_CONNECTIONS: usize = 128;
+
 #[derive(Debug, Default)]
 pub struct GatewayMetrics {
     pub active_connections: AtomicUsize,
@@ -24,6 +30,8 @@ pub struct GatewayMetricsSnapshot {
     pub soft_fd_limit: u64,
     pub hard_fd_limit: u64,
     pub fd_utilization_pct: f64,
+    pub resident_memory_bytes: Option<u64>,
+    pub available_memory_bytes: Option<u64>,
     pub active_connections: usize,
     pub idle_connections: usize,
     pub half_closed_connections: usize,
@@ -64,6 +72,41 @@ pub fn get_fd_limits() -> (u64, u64) {
     }
 }
 
+pub fn get_resident_memory_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let resident_kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    Some(resident_kib.saturating_mul(1024))
+}
+
+pub fn get_available_memory_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let host_available = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .saturating_mul(1024);
+
+    let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let cgroup_current = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    match (cgroup_max, cgroup_current) {
+        (Some(max), Some(current)) => Some(host_available.min(max.saturating_sub(current))),
+        _ => Some(host_available),
+    }
+}
+
 pub fn raise_nofile_limit(target: u64) -> std::io::Result<(u64, u64)> {
     let mut rlim = libc::rlimit {
         rlim_cur: 0,
@@ -84,15 +127,29 @@ pub fn raise_nofile_limit(target: u64) -> std::io::Result<(u64, u64)> {
 
 pub fn calculate_safe_max_connections(configured: Option<usize>) -> usize {
     let (soft, _) = get_fd_limits();
-    // Reserve 128 FDs for process operations (logging, DNS, epoll, signals, listener)
-    let available = (soft as usize).saturating_sub(128);
+    let available_memory = get_available_memory_bytes();
+    calculate_safe_max_connections_with_limits(configured, soft, available_memory)
+}
+
+fn calculate_safe_max_connections_with_limits(
+    configured: Option<usize>,
+    soft_fd_limit: u64,
+    available_memory: Option<u64>,
+) -> usize {
+    let available = (soft_fd_limit as usize).saturating_sub(FD_RESERVE);
     // Each connection uses 2 FDs: client + server
-    let safe_from_nofile = (available / 2).max(10);
-    if let Some(cfg) = configured {
-        cfg.min(safe_from_nofile)
-    } else {
-        safe_from_nofile.min(10000)
-    }
+    let safe_from_nofile = (available / 2).max(1);
+    let safe_from_memory = available_memory
+        .map(|bytes| {
+            bytes
+                .saturating_sub(MEMORY_RESERVE_BYTES)
+                .checked_div(MEMORY_PER_CONNECTION_BYTES)
+                .unwrap_or_default() as usize
+        })
+        .unwrap_or(FALLBACK_MEMORY_CONNECTIONS)
+        .max(1);
+    let safe_limit = safe_from_nofile.min(safe_from_memory).min(MAX_CONNECTIONS);
+    configured.unwrap_or(safe_limit).min(safe_limit)
 }
 
 impl GatewayMetrics {
@@ -109,6 +166,8 @@ impl GatewayMetrics {
             soft_fd_limit: soft,
             hard_fd_limit: hard,
             fd_utilization_pct: pct,
+            resident_memory_bytes: get_resident_memory_bytes(),
+            available_memory_bytes: get_available_memory_bytes(),
             active_connections: self.active_connections.load(Ordering::Relaxed),
             idle_connections: self.idle_connections.load(Ordering::Relaxed),
             half_closed_connections: self.half_closed_connections.load(Ordering::Relaxed),
@@ -121,5 +180,34 @@ impl GatewayMetrics {
             bytes_client_to_server: self.bytes_client_to_server.load(Ordering::Relaxed),
             bytes_server_to_client: self.bytes_server_to_client.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_limit_respects_available_memory_even_with_high_fd_limit() {
+        let available = 300 * 1024 * 1024;
+        let safe =
+            calculate_safe_max_connections_with_limits(Some(10_000), 65_536, Some(available));
+        assert_eq!(safe, 236);
+        assert_eq!(
+            calculate_safe_max_connections_with_limits(Some(25), 65_536, Some(available)),
+            25
+        );
+    }
+
+    #[test]
+    fn connection_limit_uses_conservative_fallback_when_memory_is_unavailable() {
+        assert_eq!(
+            calculate_safe_max_connections_with_limits(None, 65_536, None),
+            FALLBACK_MEMORY_CONNECTIONS
+        );
+        assert_eq!(
+            calculate_safe_max_connections_with_limits(None, 200, Some(32 * 1024 * 1024)),
+            1
+        );
     }
 }
