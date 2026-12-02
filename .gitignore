@@ -36,6 +36,7 @@ events.jsonl.*
 .env.*
 !.env.example
 *.key
+*.pem
 *.p12
 *.pfx
 *.jks
