@@ -41,16 +41,19 @@ async fn test_state_manager_caching_and_expiry() {
     let sm = StateManager::new(1); // 1 second TTL
 
     // Non-existent key
-    assert_eq!(sm.get_decision("unknown.domain.test").await, None);
+    assert_eq!(sm.get_decision("unknown.domain.test", 443).await, None);
 
     // Set decision
-    sm.set_decision("example.org", Decision::Direct, false)
+    sm.set_decision("example.org", 443, Decision::Direct, false)
         .await;
-    assert_eq!(sm.get_decision("example.org").await, Some(Decision::Direct));
+    assert_eq!(
+        sm.get_decision("example.org", 443).await,
+        Some(Decision::Direct)
+    );
 
     // Wait for expiration
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    assert_eq!(sm.get_decision("example.org").await, None);
+    assert_eq!(sm.get_decision("example.org", 443).await, None);
 }
 
 #[tokio::test]
@@ -66,7 +69,7 @@ async fn test_single_flight_deduplication() {
         let counter_clone = probe_counter.clone();
         handles.push(tokio::spawn(async move {
             sm_clone
-                .get_or_evaluate(target, || async move {
+                .get_or_evaluate(target, 443, || async move {
                     // Simulate an expensive network probe
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     counter_clone.fetch_add(1, Ordering::SeqCst);
@@ -94,21 +97,21 @@ async fn test_dynamic_route_failure_and_demotion() {
     let sm = StateManager::new(300);
     let host = "flaky.service.test";
 
-    sm.set_decision(host, Decision::Direct, false).await;
-    assert_eq!(sm.get_decision(host).await, Some(Decision::Direct));
+    sm.set_decision(host, 443, Decision::Direct, false).await;
+    assert_eq!(sm.get_decision(host, 443).await, Some(Decision::Direct));
 
     // 1 failure should not expire it yet
-    sm.record_failure(host).await;
-    assert_eq!(sm.get_decision(host).await, Some(Decision::Direct));
+    sm.record_failure(host, 443).await;
+    assert_eq!(sm.get_decision(host, 443).await, Some(Decision::Direct));
 
     // 2 failures
-    sm.record_failure(host).await;
-    assert_eq!(sm.get_decision(host).await, Some(Decision::Direct));
+    sm.record_failure(host, 443).await;
+    assert_eq!(sm.get_decision(host, 443).await, Some(Decision::Direct));
 
     // 3 consecutive failures triggers immediate expiration for failover
-    sm.record_failure(host).await;
+    sm.record_failure(host, 443).await;
     assert_eq!(
-        sm.get_decision(host).await,
+        sm.get_decision(host, 443).await,
         None,
         "Route should be expired after 3 consecutive failures to trigger failover"
     );
@@ -191,20 +194,20 @@ async fn test_route_flapping_prevention_and_success_reset() {
     let sm = StateManager::new(300);
     let host = "intermittent.service.test";
 
-    sm.set_decision(host, Decision::Direct, false).await;
+    sm.set_decision(host, 443, Decision::Direct, false).await;
 
     // Simulate 2 transient failures
-    sm.record_failure(host).await;
-    sm.record_failure(host).await;
-    assert_eq!(sm.get_decision(host).await, Some(Decision::Direct));
+    sm.record_failure(host, 443).await;
+    sm.record_failure(host, 443).await;
+    assert_eq!(sm.get_decision(host, 443).await, Some(Decision::Direct));
 
     // A successful connection occurs -> failure counter resets to 0
-    sm.record_success(host).await;
+    sm.record_success(host, 443).await;
 
     // Another transient failure occurs -> failure counter is now 1, NOT 3
-    sm.record_failure(host).await;
+    sm.record_failure(host, 443).await;
     assert_eq!(
-        sm.get_decision(host).await,
+        sm.get_decision(host, 443).await,
         Some(Decision::Direct),
         "Single failure after success should NOT expire route; protects against flapping"
     );
@@ -214,15 +217,15 @@ async fn test_route_flapping_prevention_and_success_reset() {
 async fn test_remote_route_failure_expires_and_valid_probe_can_restore_direct() {
     let sm = StateManager::new(1800);
     let host = "route-recovery.test";
-    sm.record_route_success(host, Decision::Remote).await;
-    assert_eq!(sm.get_decision(host).await, Some(Decision::Remote));
-    sm.record_failure(host).await;
-    sm.record_failure(host).await;
-    assert_eq!(sm.get_decision(host).await, Some(Decision::Remote));
-    sm.record_failure(host).await;
-    assert_eq!(sm.get_decision(host).await, None);
-    sm.record_route_success(host, Decision::Direct).await;
-    assert_eq!(sm.get_decision(host).await, Some(Decision::Direct));
+    sm.record_route_success(host, 443, Decision::Remote).await;
+    assert_eq!(sm.get_decision(host, 443).await, Some(Decision::Remote));
+    sm.record_failure(host, 443).await;
+    sm.record_failure(host, 443).await;
+    assert_eq!(sm.get_decision(host, 443).await, Some(Decision::Remote));
+    sm.record_failure(host, 443).await;
+    assert_eq!(sm.get_decision(host, 443).await, None);
+    sm.record_route_success(host, 443, Decision::Direct).await;
+    assert_eq!(sm.get_decision(host, 443).await, Some(Decision::Direct));
 }
 
 #[tokio::test]
@@ -234,7 +237,9 @@ async fn test_doh_failure_is_returned_without_network() {
         Duration::from_millis(50),
         move |_, _| {
             counter.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(anyhow::anyhow!("simulated DoH transport failure")) })
+            Box::pin(async {
+                Err::<Vec<IpAddr>, _>(anyhow::anyhow!("simulated DoH transport failure"))
+            })
         },
     )
     .await;
@@ -296,7 +301,6 @@ async fn test_config_defaults_and_env_overrides() {
     let cfg = dflux::config::DFluxConfig::default();
     assert_eq!(cfg.gateway.port, 12345);
     assert_eq!(cfg.gateway.proxy_port, 8080);
-    assert!(cfg.gateway.enable_transparent);
     assert!(cfg.gateway.exclude_subnets.contains("192.168.0.0/16"));
 }
 
@@ -388,7 +392,7 @@ fn test_doh_cname_chain_and_loop_detection() {
 
     let rec_cname = Record::from_rdata(
         Name::from_ascii(base_name).unwrap(),
-        300,
+        60,
         RData::CNAME(CNAME(Name::from_ascii("cname1.example.").unwrap())),
     );
     let rec_a = Record::from_rdata(
@@ -403,6 +407,10 @@ fn test_doh_cname_chain_and_loop_detection() {
     let ips = dns::parse_doh_response(&wire, query_id, "target.example")
         .expect("Valid CNAME chain should resolve");
     assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42))]);
+    let answer = dns::parse_doh_response_with_ttl(&wire, query_id, "target.example")
+        .expect("TTL-aware parser should preserve DNS lifetimes");
+    assert_eq!(answer.ips, ips);
+    assert_eq!(answer.ttl, Duration::from_secs(60));
 
     // DNS parser accepts IN and rejects a non-IN question class.
     let mut class_in = msg.clone();
@@ -713,14 +721,15 @@ fn test_gateway_nft_rules_contain_forward_conntrack_and_masquerade() {
 }
 
 #[test]
-fn test_gateway_nft6_rules_contain_forward_reject() {
+fn test_gateway_nft6_rules_reject_unsupported_web_without_dropping_forwarding() {
     let engine = RoutingEngine::new(12345, "eth0".to_string(), None, "10.0.0.0/8".to_string());
     let rules6 = engine.generate_nft6_rules();
 
     assert!(rules6.contains("table ip6 dflux6"));
     assert!(rules6.contains("chain prerouting"));
-    assert!(rules6.contains("chain forward"));
-    assert!(rules6.contains("reject with icmpv6 type admin-prohibited"));
+    assert!(rules6.contains("tcp dport { 80, 443 } reject"));
+    assert!(!rules6.contains("chain forward"));
+    assert!(!rules6.contains("policy drop"));
     assert!(rules6.contains("chain output"));
 }
 

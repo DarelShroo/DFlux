@@ -10,16 +10,16 @@ ctrlc = "3.5.2"
 dotenvy = "0.15"
 hickory-resolver = "0.26.3"
 libc = "0.2.189"
-rustls = "0.23.45"
+rustls = "0.23.46"
 rustls-pki-types = "1.15.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 socket2 = { version = "0.6.5", features = ["all"] }
 thiserror = "2.0.20"
 tls-parser = "0.12.2"
-tokio = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.53.3", features = ["full"] }
 tokio-rustls = "0.26.5"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-webpki-roots = "1.0.9"
+webpki-roots = "1.0.10"
 x509-parser = "0.18.1"

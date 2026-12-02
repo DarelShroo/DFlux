@@ -26,10 +26,10 @@ pub struct GatewayMetrics {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayMetricsSnapshot {
-    pub open_fds: usize,
+    pub open_fds: Option<usize>,
     pub soft_fd_limit: u64,
     pub hard_fd_limit: u64,
-    pub fd_utilization_pct: f64,
+    pub fd_utilization_pct: Option<f64>,
     pub resident_memory_bytes: Option<u64>,
     pub available_memory_bytes: Option<u64>,
     pub active_connections: usize,
@@ -53,11 +53,10 @@ pub fn global_metrics() -> Arc<GatewayMetrics> {
         .clone()
 }
 
-pub fn get_open_fd_count() -> usize {
-    match std::fs::read_dir("/proc/self/fd") {
-        Ok(entries) => entries.count().saturating_sub(1),
-        Err(_) => 0,
-    }
+pub fn get_open_fd_count() -> Option<usize> {
+    let entries = std::fs::read_dir("/proc/self/fd").ok()?;
+    let entries = entries.collect::<std::io::Result<Vec<_>>>().ok()?;
+    entries.len().checked_sub(1)
 }
 
 pub fn get_fd_limits() -> (u64, u64) {
@@ -127,18 +126,27 @@ pub fn raise_nofile_limit(target: u64) -> std::io::Result<(u64, u64)> {
 
 pub fn calculate_safe_max_connections(configured: Option<usize>) -> usize {
     let (soft, _) = get_fd_limits();
+    let open_fds = get_open_fd_count();
     let available_memory = get_available_memory_bytes();
-    calculate_safe_max_connections_with_limits(configured, soft, available_memory)
+    calculate_safe_max_connections_with_limits(configured, soft, open_fds, available_memory)
 }
 
 fn calculate_safe_max_connections_with_limits(
     configured: Option<usize>,
     soft_fd_limit: u64,
+    open_fds: Option<usize>,
     available_memory: Option<u64>,
 ) -> usize {
-    let available = (soft_fd_limit as usize).saturating_sub(FD_RESERVE);
+    let used = open_fds.and_then(|count| u64::try_from(count).ok());
+    let available_fd_budget = used
+        .map(|used| {
+            soft_fd_limit
+                .saturating_sub(used)
+                .saturating_sub(FD_RESERVE as u64)
+        })
+        .unwrap_or_default();
     // Each connection uses 2 FDs: client + server
-    let safe_from_nofile = (available / 2).max(1);
+    let safe_from_nofile = usize::try_from(available_fd_budget / 2).unwrap_or(usize::MAX);
     let safe_from_memory = available_memory
         .map(|bytes| {
             bytes
@@ -146,8 +154,7 @@ fn calculate_safe_max_connections_with_limits(
                 .checked_div(MEMORY_PER_CONNECTION_BYTES)
                 .unwrap_or_default() as usize
         })
-        .unwrap_or(FALLBACK_MEMORY_CONNECTIONS)
-        .max(1);
+        .unwrap_or(FALLBACK_MEMORY_CONNECTIONS);
     let safe_limit = safe_from_nofile.min(safe_from_memory).min(MAX_CONNECTIONS);
     configured.unwrap_or(safe_limit).min(safe_limit)
 }
@@ -156,11 +163,8 @@ impl GatewayMetrics {
     pub fn snapshot(&self) -> GatewayMetricsSnapshot {
         let open_fds = get_open_fd_count();
         let (soft, hard) = get_fd_limits();
-        let pct = if soft > 0 {
-            (open_fds as f64 / soft as f64) * 100.0
-        } else {
-            0.0
-        };
+        let pct =
+            open_fds.and_then(|open| (soft > 0).then_some((open as f64 / soft as f64) * 100.0));
         GatewayMetricsSnapshot {
             open_fds,
             soft_fd_limit: soft,
@@ -190,11 +194,15 @@ mod tests {
     #[test]
     fn connection_limit_respects_available_memory_even_with_high_fd_limit() {
         let available = 300 * 1024 * 1024;
-        let safe =
-            calculate_safe_max_connections_with_limits(Some(10_000), 65_536, Some(available));
+        let safe = calculate_safe_max_connections_with_limits(
+            Some(10_000),
+            65_536,
+            Some(0),
+            Some(available),
+        );
         assert_eq!(safe, 236);
         assert_eq!(
-            calculate_safe_max_connections_with_limits(Some(25), 65_536, Some(available)),
+            calculate_safe_max_connections_with_limits(Some(25), 65_536, Some(0), Some(available),),
             25
         );
     }
@@ -202,12 +210,34 @@ mod tests {
     #[test]
     fn connection_limit_uses_conservative_fallback_when_memory_is_unavailable() {
         assert_eq!(
-            calculate_safe_max_connections_with_limits(None, 65_536, None),
+            calculate_safe_max_connections_with_limits(None, 65_536, Some(0), None),
             FALLBACK_MEMORY_CONNECTIONS
         );
         assert_eq!(
-            calculate_safe_max_connections_with_limits(None, 200, Some(32 * 1024 * 1024)),
-            1
+            calculate_safe_max_connections_with_limits(None, 200, Some(0), Some(32 * 1024 * 1024),),
+            0
+        );
+    }
+
+    #[test]
+    fn connection_limit_subtracts_open_descriptors_and_reserve() {
+        let available_memory = Some(1024 * 1024 * 1024);
+        assert_eq!(
+            calculate_safe_max_connections_with_limits(None, 160, Some(129), available_memory,),
+            0
+        );
+        assert_eq!(
+            calculate_safe_max_connections_with_limits(None, 512, Some(128), available_memory,),
+            128
+        );
+        assert_eq!(
+            calculate_safe_max_connections_with_limits(None, 65_536, None, available_memory,),
+            0,
+            "an unavailable FD count must not be reported as available capacity"
+        );
+        assert_eq!(
+            calculate_safe_max_connections_with_limits(Some(0), 65_536, Some(0), available_memory,),
+            0
         );
     }
 }

@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: u8 = 1;
 const DEFAULT_BUFFER_CAPACITY: usize = 2048;
@@ -78,11 +80,83 @@ struct Inner {
     events: VecDeque<Event>,
     next_id: u64,
     dropped_events: u64,
+    dropped_disk_events: u64,
 }
 
 pub struct Observer {
     config: ObserverConfig,
     inner: Mutex<Inner>,
+    disk_writer: Option<DiskWriter>,
+}
+
+enum DiskMessage {
+    Event(Box<Event>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+struct DiskWriterConfig {
+    directory: PathBuf,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+}
+
+struct DiskWriter {
+    sender: SyncSender<DiskMessage>,
+    failures: Arc<AtomicU64>,
+}
+
+impl DiskWriter {
+    fn new(config: DiskWriterConfig, queue_capacity: usize) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(queue_capacity.max(1));
+        let failures = Arc::new(AtomicU64::new(0));
+        let worker_failures = failures.clone();
+        std::thread::Builder::new()
+            .name("dflux-event-writer".into())
+            .spawn(move || {
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        DiskMessage::Event(event) => {
+                            if let Err(error) = append_event_to_disk(&config, event.as_ref()) {
+                                worker_failures.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(error = %error, "observability disk write failed");
+                            }
+                        }
+                        DiskMessage::Flush(acknowledgement) => {
+                            let _ = acknowledgement.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { sender, failures })
+    }
+
+    fn try_append(&self, event: Event) -> bool {
+        self.sender
+            .try_send(DiskMessage::Event(Box::new(event)))
+            .is_ok()
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let (acknowledgement, receiver) = mpsc::sync_channel(0);
+        let mut message = DiskMessage::Flush(acknowledgement);
+        loop {
+            match self.sender.try_send(message) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(returned)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    message = returned;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        receiver
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .is_ok()
+    }
 }
 
 static GLOBAL: OnceLock<Arc<Observer>> = OnceLock::new();
@@ -90,18 +164,38 @@ static GLOBAL: OnceLock<Arc<Observer>> = OnceLock::new();
 impl Observer {
     pub fn new(config: ObserverConfig) -> Arc<Self> {
         let max_file_bytes = config.max_file_bytes.max(1);
-        let observer = Arc::new(Self {
-            config: ObserverConfig {
-                buffer_capacity: config.buffer_capacity.max(1),
-                max_file_bytes,
-                max_total_bytes: config.max_total_bytes.max(max_file_bytes),
-                ..config
+        let normalized_config = ObserverConfig {
+            buffer_capacity: config.buffer_capacity.max(1),
+            max_file_bytes,
+            max_total_bytes: config.max_total_bytes.max(max_file_bytes),
+            ..config
+        };
+        let (disk_writer, writer_start_failures) = match &normalized_config.directory {
+            Some(directory) => match DiskWriter::new(
+                DiskWriterConfig {
+                    directory: directory.clone(),
+                    max_file_bytes: normalized_config.max_file_bytes,
+                    max_total_bytes: normalized_config.max_total_bytes,
+                },
+                normalized_config.buffer_capacity,
+            ) {
+                Ok(writer) => (Some(writer), 0),
+                Err(error) => {
+                    eprintln!("Could not start DFlux event writer: {error}");
+                    (None, 1)
+                }
             },
+            None => (None, 0),
+        };
+        let observer = Arc::new(Self {
+            config: normalized_config,
             inner: Mutex::new(Inner {
                 events: VecDeque::new(),
                 next_id: 1,
                 dropped_events: 0,
+                dropped_disk_events: writer_start_failures,
             }),
+            disk_writer,
         });
         observer.load_existing_events();
         observer
@@ -129,10 +223,14 @@ impl Observer {
             inner.events.pop_front();
             inner.dropped_events = inner.dropped_events.saturating_add(1);
         }
-        if let Some(directory) = &self.config.directory
-            && let Err(error) = self.append_to_disk(directory, &event)
-        {
-            tracing::warn!(error = %error, "observability disk write failed");
+        if self.config.directory.is_some() {
+            let queued = self
+                .disk_writer
+                .as_ref()
+                .is_some_and(|writer| writer.try_append(event.clone()));
+            if !queued {
+                inner.dropped_disk_events = inner.dropped_disk_events.saturating_add(1);
+            }
         }
         inner.events.push_back(event);
     }
@@ -151,6 +249,26 @@ impl Observer {
             .unwrap_or_default()
     }
 
+    pub fn dropped_disk_events(&self) -> u64 {
+        let buffered_drops = self
+            .inner
+            .lock()
+            .map(|inner| inner.dropped_disk_events)
+            .unwrap_or_default();
+        buffered_drops.saturating_add(
+            self.disk_writer
+                .as_ref()
+                .map_or(0, |writer| writer.failures.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Waits briefly for queued event writes to reach disk during orderly shutdown.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        self.disk_writer
+            .as_ref()
+            .is_none_or(|writer| writer.flush(timeout))
+    }
+
     pub fn export_json(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -159,30 +277,12 @@ impl Observer {
             "schema_version": SCHEMA_VERSION,
             "exported_at_ms": now_ms(),
             "dropped_events": self.dropped_events(),
+            "dropped_disk_events": self.dropped_disk_events(),
             "events": self.snapshot(),
         });
         let mut file = File::create(path)?;
         serde_json::to_writer_pretty(&mut file, &report)?;
         file.write_all(b"\n")
-    }
-
-    fn append_to_disk(&self, directory: &Path, event: &Event) -> std::io::Result<()> {
-        fs::create_dir_all(directory)?;
-        let path = directory.join("events.jsonl");
-        let encoded = serde_json::to_vec(event)?;
-        let current_size = fs::metadata(&path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-        if current_size.saturating_add(encoded.len() as u64 + 1) > self.config.max_file_bytes {
-            let rotated = directory.join(format!("events-{}-{}.jsonl", now_ms(), event.event_id));
-            if path.exists() {
-                fs::rename(&path, rotated)?;
-            }
-        }
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(&encoded)?;
-        file.write_all(b"\n")?;
-        self.enforce_total_limit(directory)
     }
 
     fn load_existing_events(&self) {
@@ -207,29 +307,47 @@ impl Observer {
             inner.events.push_back(event);
         }
     }
+}
 
-    fn enforce_total_limit(&self, directory: &Path) -> std::io::Result<()> {
-        let mut files = fs::read_dir(directory)?
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("events"))
-            .filter_map(|entry| {
-                let size = entry.metadata().ok()?.len();
-                Some((entry.path(), size))
-            })
-            .collect::<Vec<_>>();
-        let mut total = files.iter().map(|(_, size)| *size).sum::<u64>();
-        files.sort_by_key(|(path, _)| path.clone());
-        for (path, size) in files {
-            if total <= self.config.max_total_bytes
-                || path.file_name().is_some_and(|name| name == "events.jsonl")
-            {
-                continue;
-            }
-            fs::remove_file(path)?;
-            total = total.saturating_sub(size);
+fn append_event_to_disk(config: &DiskWriterConfig, event: &Event) -> std::io::Result<()> {
+    let directory = &config.directory;
+    fs::create_dir_all(directory)?;
+    let path = directory.join("events.jsonl");
+    let encoded = serde_json::to_vec(event)?;
+    let current_size = fs::metadata(&path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if current_size.saturating_add(encoded.len() as u64 + 1) > config.max_file_bytes {
+        let rotated = directory.join(format!("events-{}-{}.jsonl", now_ms(), event.event_id));
+        if path.exists() {
+            fs::rename(&path, rotated)?;
         }
-        Ok(())
     }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(&encoded)?;
+    file.write_all(b"\n")?;
+    enforce_total_limit(directory, config.max_total_bytes)
+}
+
+fn enforce_total_limit(directory: &Path, max_total_bytes: u64) -> std::io::Result<()> {
+    let mut files = fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("events"))
+        .filter_map(|entry| {
+            let size = entry.metadata().ok()?.len();
+            Some((entry.path(), size))
+        })
+        .collect::<Vec<_>>();
+    let mut total = files.iter().map(|(_, size)| *size).sum::<u64>();
+    files.sort_by_key(|(path, _)| path.clone());
+    for (path, size) in files {
+        if total <= max_total_bytes || path.file_name().is_some_and(|name| name == "events.jsonl") {
+            continue;
+        }
+        fs::remove_file(path)?;
+        total = total.saturating_sub(size);
+    }
+    Ok(())
 }
 
 pub fn event(level: Level, event_type: &str, component: &str, operation: &str) -> Event {
@@ -346,6 +464,7 @@ mod tests {
             );
             observer.emit(event);
         }
+        assert!(observer.flush(Duration::from_secs(2)));
         let total = fs::read_dir(&directory)
             .unwrap()
             .filter_map(Result::ok)
@@ -357,5 +476,22 @@ mod tests {
             "event files exceeded configured total: {total}"
         );
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn disk_write_failures_are_counted_without_blocking_event_producers() {
+        let path = std::env::temp_dir().join(format!("dflux-observability-file-{}", now_ms()));
+        fs::write(&path, b"not a directory").unwrap();
+        let observer = Observer::new(ObserverConfig {
+            directory: Some(path.clone()),
+            buffer_capacity: 2,
+            max_file_bytes: 100,
+            max_total_bytes: 200,
+        });
+        observer.emit(event(Level::Warn, "disk-failure", "test", "run"));
+        assert!(observer.flush(Duration::from_secs(2)));
+        assert!(observer.dropped_disk_events() >= 1);
+        assert_eq!(observer.snapshot().len(), 1);
+        let _ = fs::remove_file(path);
     }
 }

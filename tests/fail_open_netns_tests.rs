@@ -108,7 +108,6 @@ fn test_fail_open_lifecycle() {
     use std::fs;
     use std::net::UdpSocket;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     let direct_iface = env::var("DFLUX_FAILOPEN_IFACE").expect("direct interface name");
     run_ok(
@@ -283,5 +282,5 @@ fn test_fail_open_lifecycle() {
         Command::new("nft").args(["delete", "table", "ip", "dflux_failopen"]),
         "remove isolated fail-open table",
     );
-    fs::remove_dir_all(PathBuf::from(run_dir)).unwrap();
+    fs::remove_dir_all(run_dir).unwrap();
 }

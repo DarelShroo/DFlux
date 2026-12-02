@@ -21,10 +21,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 - `src/proxy/`: observe-mode `CONNECT` proxy.
 - `src/probes/`: route classification, DNS-over-HTTPS, TCP, and TLS probes.
 - `src/outbound/`, `src/egress/`: interface selection and socket isolation.
-- `src/state/`: cache and per-hostname single-flight evaluation.
+- `src/state/`: bounded route cache and per-host/port single-flight evaluation.
 - `src/observability.rs`, `src/telemetry/`, `src/systemd_notify.rs`: events,
   process metrics, and notify/watchdog protocol.
-- `tests/`: audit, resilience, and namespace integration tests.
+- `tests/`: audit, resilience, namespace integration tests, and opt-in scripts
+  under `tests/netns/`.
 - `systemd/dflux.service`, `.env.example`, `scripts/run_audit_tests.sh`:
   operational examples and utilities; review them before use.
 
@@ -60,11 +61,12 @@ endpoints and clones a temporary repository.
 4. Do not reuse DIRECT DNS for REMOTE; DNS caches are separate by policy.
    Do not change failover behavior without regression tests.
 5. Keep sockets, tasks, buffers, connections, and deadlines bounded.
-   Admission uses semaphores and estimated FD/memory limits.
+   Admission uses semaphores and available-FD/memory estimates; it refuses to
+   start if FD use cannot be measured or safe capacity is zero.
 6. Application traffic is TCP passthrough; DFlux does not terminate client TLS
    or store payloads.
-7. The current enforce mode is not safe for IPv6 forwarding: its `ip6` table
-   contains a `forward` chain with `drop` policy.
+7. Enforce does not proxy IPv6 and rejects TCP 80/443. It must not install a
+   global IPv6 forward-drop chain; other IPv6 forwarding follows host policy.
 8. Do not claim `diagnose` queries live daemon metrics: it reports the invoking
    process. Persisted events can be loaded.
 9. Do not run `mode enforce`, `rollback`, nft/ip/sysctl commands, or service

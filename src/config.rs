@@ -10,10 +10,6 @@ fn default_half_close_timeout() -> u64 {
     15
 }
 
-fn default_connect_timeout() -> u64 {
-    4
-}
-
 fn default_preserve_ip_forward() -> bool {
     true
 }
@@ -34,14 +30,11 @@ pub struct EgressConfig {
 pub struct GatewayConfig {
     pub port: u16,
     pub proxy_port: u16,
-    pub enable_transparent: bool,
     pub exclude_subnets: String,
     #[serde(default = "default_tcp_idle_timeout")]
     pub tcp_idle_timeout_secs: u64,
     #[serde(default = "default_half_close_timeout")]
     pub half_close_timeout_secs: u64,
-    #[serde(default = "default_connect_timeout")]
-    pub connect_timeout_secs: u64,
     #[serde(default)]
     pub max_connections: Option<usize>,
     #[serde(default = "default_preserve_ip_forward")]
@@ -74,7 +67,6 @@ impl Default for DFluxConfig {
                     .ok()
                     .and_then(|p| p.parse().ok())
                     .unwrap_or(8080),
-                enable_transparent: true,
                 exclude_subnets: std::env::var("DFLUX_EXCLUDE_SUBNETS").unwrap_or_else(|_| {
                     "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8".to_string()
                 }),
@@ -86,10 +78,6 @@ impl Default for DFluxConfig {
                     .ok()
                     .and_then(|p| p.parse().ok())
                     .unwrap_or(15),
-                connect_timeout_secs: std::env::var("DFLUX_CONNECT_TIMEOUT_SECS")
-                    .ok()
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(4),
                 max_connections: std::env::var("DFLUX_MAX_CONNECTIONS")
                     .ok()
                     .and_then(|p| p.parse().ok()),
@@ -146,6 +134,11 @@ impl DFluxConfig {
         }
         if self.gateway.port == 0 || self.gateway.proxy_port == 0 {
             return Err(anyhow::anyhow!("gateway ports must be non-zero"));
+        }
+        if self.gateway.max_connections == Some(0) {
+            return Err(anyhow::anyhow!(
+                "max_connections must be greater than 0 when configured"
+            ));
         }
         if self.gateway.tcp_idle_timeout_secs == 0 {
             return Err(anyhow::anyhow!(
@@ -253,11 +246,9 @@ mod tests {
             gateway: GatewayConfig {
                 port: 12345,
                 proxy_port: 8080,
-                enable_transparent: true,
                 exclude_subnets: "127.0.0.0/8".into(),
                 tcp_idle_timeout_secs: 120,
                 half_close_timeout_secs: 15,
-                connect_timeout_secs: 4,
                 max_connections: None,
                 preserve_ip_forward: true,
                 watchdog_secs: None,
@@ -281,6 +272,11 @@ mod tests {
         assert!(config("tun-test").validate_with_sysfs(&root).is_err());
         assert!(config("missing-test").validate_with_sysfs(&root).is_err());
         assert!(config("").validate_with_sysfs(&root).is_err());
+        let mut no_connections = config("enp-test");
+        no_connections.gateway.max_connections = Some(0);
+        assert!(no_connections.validate_with_sysfs(&root).is_err());
+        no_connections.gateway.max_connections = Some(1);
+        assert!(no_connections.validate_with_sysfs(&root).is_ok());
         // A non-directory sysfs root models a sysfs lookup that cannot provide an interface.
         let invalid_sysfs = temp_path("not-sysfs");
         std::fs::write(&invalid_sysfs, b"not a sysfs directory").unwrap();

@@ -16,9 +16,11 @@ if cleanup fails. It is not an atomic distributed transaction and must not be
 allowed to remove third-party resources.
 
 The default forwarding preservation behavior may leave
-`net.ipv4.ip_forward` enabled after shutdown. The `--restore-sysctls` flag has
-a known forwarding-restore discrepancy: manual verification is mandatory.
-IPv6 forwarding can remain blocked by the shipped enforce rules.
+`net.ipv4.ip_forward` enabled after shutdown. `rollback --restore-sysctls`
+overrides the persisted preservation setting and restores the recorded value;
+check whether the host must continue forwarding for its LAN before using it.
+Enforce rejects IPv6 TCP 80/443 but no longer installs a global IPv6 forward
+drop policy.
 
 ---
 
@@ -94,11 +96,11 @@ secundarias de sysctl se ignoran si fallan. Los originales que pudo leer se
 guardan para rollback.
 
 `stop()` intenta independientemente verificar y quitar tablas `ip dflux` e
-`ip6 dflux6`, la regla pref 32000 y la ruta local en tabla 100; después restaura
+`ip6 dflux6` (la segunda puede existir de versiones anteriores), la regla pref 32000 y la ruta local en tabla 100; después restaura
 sysctls registrados. Errores de verificación/limpieza se devuelven y el estado
-se conserva si quedan recursos activos. La unidad contiene `ExecStop` y
-`ExecStopPost` de rollback además de la limpieza del daemon; son salvaguardas
-superpuestas, no una transacción distribuida.
+se conserva si quedan recursos activos. La unidad configura `ExecStopPost` para
+ejecutar rollback después de que termine el proceso. No define `ExecStop`. La
+limpieza del daemon y `ExecStopPost` no forman una transacción distribuida.
 
 Para fallo o apagado:
 
@@ -113,19 +115,26 @@ Para fallo o apagado:
 6. Reaplica el binario previo únicamente después de restablecer y verificar la
    ruta segura.
 
-### Incidencia conocida en restauración de forwarding
+### Efecto de `--restore-sysctls` en forwarding
 
-`rollback --restore-sysctls` pretende permitir restaurar `net.ipv4.ip_forward`,
-pero `RoutingEngine::stop` conserva el valor si el flag local **o** el valor
-persistido `preserve_ip_forward` es true. Como el valor persistido normalmente
-es true, el flag no consigue forzar la restauración en ese caso. No confíes en
-él como rollback completo; la comprobación manual es obligatoria. No se cambió
-el código en esta tarea.
+`rollback --restore-sysctls` fuerza la restauración del valor original de
+`net.ipv4.ip_forward` incluso cuando el state persistido pidió preservarlo. Esa
+restauración puede desactivar forwarding que una LAN necesita. Sin el flag, el
+rollback respeta la política guardada en el state. Verifica qué valor requiere
+el host antes de elegir.
 
 El default `DFLUX_PRESERVE_IP_FORWARD=true` deja forwarding IPv4 habilitado al
 parar para no desconectar clientes LAN. Otros sysctls que se registraron se
 restauran según el estado persistido. El servicio tiene límite de 5 arranques
 por 60 s; tras excederlo systemd puede dejar de reiniciar hasta intervención.
+
+El comportamiento ante fallo es fail-closed para tráfico web capturado. Si el
+listener deja de funcionar antes del rollback, nuevas conexiones IPv4 TCP
+80/443 pueden fallar mientras sigan las reglas de captura. La unidad programa
+un `ExecStopPost` de rollback; si systemd no puede ejecutarlo o el rollback
+falla, conserva el state y repite el procedimiento manual después de detener
+el servicio. No se instala un bypass DIRECT automático porque no puede
+preservar la decisión REMOTE de cada conexión.
 
 ## Actualización
 

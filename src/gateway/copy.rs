@@ -1,7 +1,7 @@
 use crate::telemetry::GatewayMetrics;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -30,6 +30,7 @@ async fn copy_direction<R, W>(
     buffer_size: usize,
     last_activity: Arc<AtomicU64>,
     metrics_counter: Arc<AtomicU64>,
+    idle_state: Arc<IdleState>,
 ) -> io::Result<u64>
 where
     R: AsyncReadExt + Unpin,
@@ -39,7 +40,10 @@ where
     let mut total_bytes = 0u64;
 
     loop {
-        let n = reader.read(&mut buf).await?;
+        idle_state.begin_read();
+        let read_result = reader.read(&mut buf).await;
+        idle_state.end_read();
+        let n = read_result?;
         if n == 0 {
             // EOF: Remote reader closed their write end. Signal FIN to our writer.
             writer.shutdown().await?;
@@ -49,6 +53,57 @@ where
         total_bytes += n as u64;
         metrics_counter.fetch_add(n as u64, Ordering::Relaxed);
         last_activity.store(coarse_now_millis(), Ordering::Relaxed);
+    }
+}
+
+struct IdleState {
+    waiting_readers: AtomicUsize,
+    idle: AtomicBool,
+    metrics: Arc<GatewayMetrics>,
+}
+
+impl IdleState {
+    fn new(metrics: Arc<GatewayMetrics>) -> Self {
+        Self {
+            waiting_readers: AtomicUsize::new(0),
+            idle: AtomicBool::new(false),
+            metrics,
+        }
+    }
+
+    fn begin_read(&self) {
+        if self.waiting_readers.fetch_add(1, Ordering::AcqRel) == 1 {
+            self.set_idle(true);
+        }
+    }
+
+    fn end_read(&self) {
+        let waiting = self.waiting_readers.fetch_sub(1, Ordering::AcqRel);
+        if waiting == 2 {
+            self.set_idle(false);
+        }
+    }
+
+    fn set_idle(&self, idle: bool) {
+        if self.idle.swap(idle, Ordering::AcqRel) != idle {
+            if idle {
+                self.metrics
+                    .idle_connections
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.metrics
+                    .idle_connections
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+struct IdleStateCleanup(Arc<IdleState>);
+
+impl Drop for IdleStateCleanup {
+    fn drop(&mut self) {
+        self.0.set_idle(false);
     }
 }
 
@@ -87,6 +142,8 @@ pub async fn copy_bidirectional_with_timeouts(
     let (s_read, s_write) = server.split();
 
     let last_activity = Arc::new(AtomicU64::new(coarse_now_millis()));
+    let idle_state = Arc::new(IdleState::new(metrics.clone()));
+    let _idle_state_cleanup = IdleStateCleanup(idle_state.clone());
 
     let c2s_counter = Arc::new(AtomicU64::new(0));
     let s2c_counter = Arc::new(AtomicU64::new(0));
@@ -97,6 +154,7 @@ pub async fn copy_bidirectional_with_timeouts(
         buffer_size,
         last_activity.clone(),
         c2s_counter.clone(),
+        idle_state.clone(),
     );
     let s2c_fut = copy_direction(
         s_read,
@@ -104,6 +162,7 @@ pub async fn copy_bidirectional_with_timeouts(
         buffer_size,
         last_activity.clone(),
         s2c_counter.clone(),
+        idle_state,
     );
 
     tokio::pin!(c2s_fut);
@@ -178,4 +237,37 @@ pub async fn copy_bidirectional_with_timeouts(
         .fetch_add(s2c_bytes, Ordering::Relaxed);
 
     Ok((c2s_bytes, s2c_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_gauge_counts_connections_waiting_in_both_directions() {
+        let metrics = Arc::new(GatewayMetrics::default());
+        let state = IdleState::new(metrics.clone());
+
+        state.begin_read();
+        assert_eq!(metrics.idle_connections.load(Ordering::Relaxed), 0);
+        state.begin_read();
+        assert_eq!(metrics.idle_connections.load(Ordering::Relaxed), 1);
+        state.end_read();
+        assert_eq!(metrics.idle_connections.load(Ordering::Relaxed), 0);
+        state.end_read();
+        assert_eq!(metrics.idle_connections.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn dropping_copy_state_clears_an_idle_gauge() {
+        let metrics = Arc::new(GatewayMetrics::default());
+        let state = Arc::new(IdleState::new(metrics.clone()));
+        let cleanup = IdleStateCleanup(state.clone());
+        state.begin_read();
+        state.begin_read();
+        assert_eq!(metrics.idle_connections.load(Ordering::Relaxed), 1);
+
+        drop(cleanup);
+        assert_eq!(metrics.idle_connections.load(Ordering::Relaxed), 0);
+    }
 }

@@ -12,6 +12,7 @@ use crate::observability::{self, Level};
 
 pub const DFLUX_SO_MARK: u32 = 0x4446;
 pub const GLOBAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+pub const MAX_CONNECT_CANDIDATES: usize = 3;
 
 #[derive(Debug, Error)]
 pub enum IsolationError {
@@ -83,7 +84,7 @@ pub async fn connect_tcp(
     connect_tcp_candidates(&[ip], port, enforce_remote, egress_mgr).await
 }
 
-/// Connects to a target TCP destination choosing from up to 3 candidate IP addresses,
+/// Connects to a target TCP destination choosing from up to three candidate IP addresses,
 /// respecting a cumulative global connection timeout of 4 seconds without resetting the clock.
 pub async fn connect_tcp_candidates(
     ips: &[IpAddr],
@@ -138,7 +139,7 @@ where
         direct.to_string()
     };
 
-    let max_candidates = ips.len().min(3);
+    let max_candidates = ips.len().min(MAX_CONNECT_CANDIDATES);
     let stream = run_candidates(max_candidates, GLOBAL_CONNECT_TIMEOUT, |idx| {
         let ip = ips[idx];
         let ifname = ifname.clone();

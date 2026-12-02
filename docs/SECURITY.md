@@ -18,8 +18,9 @@ Events and diagnostic exports may contain hostnames, interfaces, decisions,
 errors, and local counters. Protect JSONL, journal, exports, and host metadata
 as sensitive operational data.
 
-The shipped IPv6 implementation can block forwarding. The service also lacks
-gateway client authentication and systemd sandboxing.
+Enforce does not proxy IPv6: it rejects TCP 80/443 to prevent those flows from
+bypassing route policy, while other forwarded IPv6 traffic follows host policy.
+The service also lacks gateway client authentication and systemd sandboxing.
 
 ---
 
@@ -58,10 +59,31 @@ se envían por stdin, no por shell. CIDR IPv4 e interfaces se validan en
 lockfile root con permisos restrictivos y state se escribe con modo 0600 y
 rename atómico.
 
-El rollback comprueba firmas de tablas/reglas/ruta antes de borrar y evita
+El rollback comprueba marcadores de tablas/reglas/ruta antes de borrar y evita
 borrar recursos que no coinciden. Esas comprobaciones son marcadores de
 contenido, no una prueba criptográfica de procedencia. No ejecutes `rollback`
 mientras el daemon corre: el comando manual no adquiere el lock de instancia.
+
+## Dependencias
+
+El manifest y `Cargo.lock` fijan versiones que corrigen los advisories
+observados en la revisión del 2026-12-02:
+
+| Dependencia actual | Advisory corregido |
+|---|---|
+| `rustls 0.23.46` | [RUSTSEC-2026-0346](https://rustsec.org/advisories/RUSTSEC-2026-0346), [RUSTSEC-2026-0347](https://rustsec.org/advisories/RUSTSEC-2026-0347), [RUSTSEC-2026-0348](https://rustsec.org/advisories/RUSTSEC-2026-0348), [RUSTSEC-2026-0349](https://rustsec.org/advisories/RUSTSEC-2026-0349) |
+| `rustls-webpki 0.103.16` | [RUSTSEC-2026-0382](https://rustsec.org/advisories/RUSTSEC-2026-0382) |
+| `webpki-roots 1.0.10` | [RUSTSEC-2026-0381](https://rustsec.org/advisories/RUSTSEC-2026-0381) |
+| `url 2.5.9` (transitiva) | [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592) |
+| `tokio 1.53.3` | [RUSTSEC-2026-0386](https://rustsec.org/advisories/RUSTSEC-2026-0386) |
+
+Las versiones anteriores ya no quedan seleccionadas por el lockfile. En la
+validación del 2026-12-02, `cargo audit` no encontró vulnerabilidades en 233
+crates. `cargo deny check` aprobó advisories, bans y sources; licenses falló
+porque el repositorio aún no define un allowlist SPDX ni declara la licencia de
+DFlux. No se debe inferir ni inventar esa licencia: el responsable del proyecto
+debe decidirla para poder fijar la política de licencias. Repite los escaneos
+con bases actualizadas antes de cada release.
 
 ## Datos y observabilidad
 
@@ -79,7 +101,11 @@ eventos del archivo activo configurado. No hay endpoint HTTP de métricas.
 
 ## Riesgos y límites pendientes
 
-- Enforce IPv6 puede bloquear forwarding completo por `forward policy drop`.
+- Enforce rechaza IPv6 TCP 80/443 y no tiene proxy IPv6; otro forwarding IPv6
+  sigue bajo las políticas del host.
+- Si el daemon no está disponible antes del rollback, el tráfico IPv4 TCP
+  80/443 capturado permanece fail-closed. No se instala un bypass DIRECT porque
+  podría filtrar conexiones cuya política requería REMOTE.
 - DFlux no implementa autenticación del cliente del gateway ni cifrado entre
   cliente y DFlux; las conexiones del host pasan por loopback, pero tráfico
   reenviado requiere segmentación de red adecuada.

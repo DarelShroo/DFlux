@@ -3,6 +3,7 @@ pub mod tcp;
 pub mod tls;
 
 use anyhow::Result;
+use std::future::Future;
 
 #[derive(Clone, Debug)]
 pub struct ProbeReport {
@@ -46,6 +47,9 @@ pub struct RouteEvaluation {
     pub failed: bool,
 }
 
+const DIRECT_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+const REMOTE_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
+
 use crate::egress::EgressManager;
 use std::sync::Arc;
 
@@ -67,9 +71,16 @@ pub async fn evaluate_route_detailed(
 ) -> RouteEvaluation {
     // 1. If remote interface is not configured, direct is the only choice
     if egress_mgr.get_remote_interface().is_none() {
-        let report = run_probe_silent_port(target_host, port, false, egress_mgr)
-            .await
-            .unwrap_or_else(|e| failed_report(ProbeFailureKind::Tcp, e.to_string()));
+        let report = match tokio::time::timeout(
+            DIRECT_PROBE_BUDGET,
+            run_probe_silent_port(target_host, port, false, egress_mgr),
+        )
+        .await
+        {
+            Ok(Ok(report)) => report,
+            Ok(Err(error)) => failed_report(ProbeFailureKind::Tcp, error.to_string()),
+            Err(_) => failed_report(ProbeFailureKind::Timeout, "DIRECT probe timed out".into()),
+        };
         return RouteEvaluation {
             decision: Decision::Direct,
             reason: DecisionReason::RemoteUnavailable,
@@ -81,7 +92,7 @@ pub async fn evaluate_route_detailed(
 
     // 2. Optimistic Direct-first probe: test Direct with a 2-second timeout
     let direct_probe = tokio::time::timeout(
-        std::time::Duration::from_millis(2000),
+        DIRECT_PROBE_BUDGET,
         run_probe_silent_port(target_host, port, false, egress_mgr.clone()),
     )
     .await;
@@ -103,7 +114,7 @@ pub async fn evaluate_route_detailed(
 
     // 3. Direct route failed or has invalid certificate/poisoning: test Remote
     let remote_probe = tokio::time::timeout(
-        std::time::Duration::from_millis(2500),
+        REMOTE_PROBE_BUDGET,
         run_probe_silent_port(target_host, port, true, egress_mgr.clone()),
     )
     .await;
@@ -238,72 +249,109 @@ pub async fn run_probe_silent_port(
         return Ok(report);
     }
 
-    let ip = ips[0];
+    Ok(probe_candidates(port, &ips, |ip| {
+        let hostname = hostname.to_string();
+        let egress_mgr = egress_mgr.clone();
+        async move { probe_ip(&hostname, ip, port, remote, egress_mgr).await }
+    })
+    .await)
+}
+
+async fn probe_candidates<F, Fut>(port: u16, ips: &[std::net::IpAddr], mut probe: F) -> ProbeReport
+where
+    F: FnMut(std::net::IpAddr) -> Fut,
+    Fut: Future<Output = ProbeReport>,
+{
+    let mut last_failure = failed_report(ProbeFailureKind::Tcp, "no probe candidates".into());
+    for ip in ips
+        .iter()
+        .take(crate::outbound::MAX_CONNECT_CANDIDATES)
+        .copied()
+    {
+        let report = probe(ip).await;
+        if probe_passed(&report, port) {
+            return report;
+        }
+        last_failure = report;
+    }
+    last_failure
+}
+
+async fn probe_ip(
+    hostname: &str,
+    ip: std::net::IpAddr,
+    port: u16,
+    remote: bool,
+    egress_mgr: Arc<EgressManager>,
+) -> ProbeReport {
+    let mut report = ProbeReport {
+        dns_pass: true,
+        tcp_pass: false,
+        tls_pass: false,
+        cert_valid: false,
+        error_reason: None,
+        failure_kind: None,
+        certificate_subject: None,
+    };
 
     match tcp::connect(ip, port, remote, egress_mgr.clone()).await {
-        Ok(_) => {
-            report.tcp_pass = true;
-        }
-        Err(e) => {
-            report.error_reason = Some(format!("TCP_FAIL: {}", e));
+        Ok(_) => report.tcp_pass = true,
+        Err(error) => {
+            report.error_reason = Some(format!("TCP_FAIL: {error}"));
             report.failure_kind = Some(ProbeFailureKind::Tcp);
-            return Ok(report);
+            return report;
         }
     }
 
-    if port == 443 {
-        match tls::handshake_and_verify(hostname, ip, 443, remote, egress_mgr).await {
-            Ok(_) => {
-                report.tls_pass = true;
-                report.cert_valid = true;
-            }
-            Err(tls::TlsError::HostnameMismatch {
-                expected: _,
-                received,
-            }) => {
-                report.tls_pass = true;
-                report.error_reason = Some("CERTIFICATE_HOSTNAME_MISMATCH".to_string());
-                report.failure_kind = Some(ProbeFailureKind::TlsNameMismatch);
-                report.certificate_subject = Some(received);
-            }
-            Err(tls::TlsError::UntrustedCertificate { subject }) => {
-                report.error_reason = Some("CERTIFICATE_UNTRUSTED".into());
-                report.failure_kind = Some(ProbeFailureKind::TlsUntrusted);
-                report.certificate_subject = Some(subject);
-            }
-            Err(tls::TlsError::ExpiredCertificate { subject }) => {
-                report.error_reason = Some("CERTIFICATE_EXPIRED".into());
-                report.failure_kind = Some(ProbeFailureKind::TlsExpired);
-                report.certificate_subject = Some(subject);
-            }
-            Err(tls::TlsError::IncompleteChain { subject }) => {
-                report.error_reason = Some("CERTIFICATE_CHAIN_INCOMPLETE".into());
-                report.failure_kind = Some(ProbeFailureKind::TlsChain);
-                report.certificate_subject = Some(subject);
-            }
-            Err(tls::TlsError::TcpConnect(reason)) => {
-                report.error_reason = Some(format!("TLS probe TCP connect failed: {reason}"));
-                report.failure_kind = Some(ProbeFailureKind::Tcp);
-            }
-            Err(tls::TlsError::HandshakeTimeout) => {
-                report.error_reason = Some("TLS_HANDSHAKE_TIMEOUT".into());
-                report.failure_kind = Some(ProbeFailureKind::Timeout);
-            }
-            Err(tls::TlsError::HandshakeFailure(reason)) => {
-                report.error_reason = Some(format!("TLS_HANDSHAKE_FAILED: {reason}"));
-                report.failure_kind = Some(ProbeFailureKind::TlsHandshake);
-            }
-            Err(e) => {
-                report.error_reason = Some(format!("TLS_FAIL: {}", e));
-                report.failure_kind = Some(ProbeFailureKind::TlsHandshake);
-            }
-        }
-    } else {
-        // Non-TLS (e.g. port 80): TCP success is sufficient
+    if port != 443 {
         report.cert_valid = true;
+        return report;
     }
 
-    Ok(report)
+    match tls::handshake_and_verify(hostname, ip, 443, remote, egress_mgr).await {
+        Ok(()) => {
+            report.tls_pass = true;
+            report.cert_valid = true;
+        }
+        Err(tls::TlsError::HostnameMismatch { received, .. }) => {
+            report.tls_pass = true;
+            report.error_reason = Some("CERTIFICATE_HOSTNAME_MISMATCH".to_string());
+            report.failure_kind = Some(ProbeFailureKind::TlsNameMismatch);
+            report.certificate_subject = Some(received);
+        }
+        Err(tls::TlsError::UntrustedCertificate { subject }) => {
+            report.error_reason = Some("CERTIFICATE_UNTRUSTED".into());
+            report.failure_kind = Some(ProbeFailureKind::TlsUntrusted);
+            report.certificate_subject = Some(subject);
+        }
+        Err(tls::TlsError::ExpiredCertificate { subject }) => {
+            report.error_reason = Some("CERTIFICATE_EXPIRED".into());
+            report.failure_kind = Some(ProbeFailureKind::TlsExpired);
+            report.certificate_subject = Some(subject);
+        }
+        Err(tls::TlsError::IncompleteChain { subject }) => {
+            report.error_reason = Some("CERTIFICATE_CHAIN_INCOMPLETE".into());
+            report.failure_kind = Some(ProbeFailureKind::TlsChain);
+            report.certificate_subject = Some(subject);
+        }
+        Err(tls::TlsError::TcpConnect(reason)) => {
+            report.error_reason = Some(format!("TLS probe TCP connect failed: {reason}"));
+            report.failure_kind = Some(ProbeFailureKind::Tcp);
+        }
+        Err(tls::TlsError::HandshakeTimeout) => {
+            report.error_reason = Some("TLS_HANDSHAKE_TIMEOUT".into());
+            report.failure_kind = Some(ProbeFailureKind::Timeout);
+        }
+        Err(tls::TlsError::HandshakeFailure(reason)) => {
+            report.error_reason = Some(format!("TLS_HANDSHAKE_FAILED: {reason}"));
+            report.failure_kind = Some(ProbeFailureKind::TlsHandshake);
+        }
+        Err(error) => {
+            report.error_reason = Some(format!("TLS_FAIL: {error}"));
+            report.failure_kind = Some(ProbeFailureKind::TlsHandshake);
+        }
+    }
+    report
 }
 
 pub async fn run_probe(hostname: &str, remote: bool, egress_mgr: Arc<EgressManager>) -> Result<()> {
@@ -477,5 +525,74 @@ mod route_evaluation_tests {
         );
         assert_eq!(evaluation.decision, Decision::Direct);
         assert!(evaluation.failed);
+    }
+
+    #[tokio::test]
+    async fn probe_uses_later_ip_when_the_first_candidate_fails() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ips = [
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)),
+        ];
+        let first = ips[0];
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed_attempts = attempts.clone();
+        let result = probe_candidates(80, &ips, move |ip| {
+            observed_attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if ip == first {
+                    ProbeReport {
+                        dns_pass: true,
+                        tcp_pass: false,
+                        tls_pass: false,
+                        cert_valid: false,
+                        error_reason: Some("first address unreachable".into()),
+                        failure_kind: Some(ProbeFailureKind::Tcp),
+                        certificate_subject: None,
+                    }
+                } else {
+                    report(true, None, None)
+                }
+            }
+        })
+        .await;
+
+        assert!(result.tcp_pass);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn probe_candidate_count_matches_the_connector_limit() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ips = (1..=5)
+            .map(|last| IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)))
+            .collect::<Vec<_>>();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed_attempts = attempts.clone();
+        let _ = probe_candidates(80, &ips, move |_| {
+            observed_attempts.fetch_add(1, Ordering::SeqCst);
+            async {
+                ProbeReport {
+                    dns_pass: true,
+                    tcp_pass: false,
+                    tls_pass: false,
+                    cert_valid: false,
+                    error_reason: Some("unreachable".into()),
+                    failure_kind: Some(ProbeFailureKind::Tcp),
+                    certificate_subject: None,
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            crate::outbound::MAX_CONNECT_CANDIDATES
+        );
     }
 }

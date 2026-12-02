@@ -66,8 +66,8 @@ abort del proceso o fallo de kernel.
   prueba unitaria.
 - Añade pruebas focalizadas a cambios nuevos o corregidos; describe aparte lo
   que las pruebas no cubren. Las pruebas ignoradas no son evidencia ejecutada.
-- Revisa los llamadores al cambiar config o contratos. Algunas variables tienen
-  campos no consumidos; consulta [CONFIGURATION.md](CONFIGURATION.md).
+- Revisa los llamadores al cambiar config o contratos. `DFluxConfig::load`
+  acepta JSON, pero el CLI no lo usa; consulta [CONFIGURATION.md](CONFIGURATION.md).
 - Actualiza docs con cada cambio de comportamiento/configuración/operación.
 - No hagas cambios en servicios, reglas o configuración de producción durante
   el desarrollo sin autorización explícita.

@@ -46,6 +46,23 @@ async fn test_tcp_idle_timeout_aborts_hanging_connection() {
     });
 
     // Neither client nor server sends any bytes -> connection is completely idle
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while metrics
+            .idle_connections
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("idle connection gauge should become non-zero");
+    assert_eq!(
+        metrics
+            .idle_connections
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     let res = proxy_handle.await.unwrap();
 
     assert!(res.is_err(), "Idle connection must return an error");
@@ -61,6 +78,13 @@ async fn test_tcp_idle_timeout_aborts_hanging_connection() {
             .load(std::sync::atomic::Ordering::Relaxed)
             >= 1,
         "Idle timeout counter must be incremented"
+    );
+    assert_eq!(
+        metrics
+            .idle_connections
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "closed connections must leave the idle gauge"
     );
 
     // Verify sockets can be dropped and descriptors freed
@@ -551,11 +575,9 @@ fn test_config_gateway_timeouts_and_concurrency_defaults() {
     let cfg = GatewayConfig {
         port: 12345,
         proxy_port: 8080,
-        enable_transparent: true,
         exclude_subnets: "10.0.0.0/8".into(),
         tcp_idle_timeout_secs: 120,
         half_close_timeout_secs: 15,
-        connect_timeout_secs: 4,
         max_connections: None,
         preserve_ip_forward: true,
         watchdog_secs: Some(15),
@@ -563,7 +585,6 @@ fn test_config_gateway_timeouts_and_concurrency_defaults() {
 
     assert_eq!(cfg.tcp_idle_timeout_secs, 120);
     assert_eq!(cfg.half_close_timeout_secs, 15);
-    assert_eq!(cfg.connect_timeout_secs, 4);
     assert!(cfg.preserve_ip_forward);
     assert_eq!(cfg.watchdog_secs, Some(15));
 }

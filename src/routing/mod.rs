@@ -69,6 +69,7 @@ pub struct RoutingEngine {
     created_route: AtomicBool,
     state_active: AtomicBool,
     pub preserve_ip_forward: bool,
+    force_sysctl_restore: bool,
     defer_cleanup_to_systemd: bool,
 }
 
@@ -112,6 +113,7 @@ impl RoutingEngine {
             created_route: AtomicBool::new(false),
             state_active: AtomicBool::new(false),
             preserve_ip_forward,
+            force_sysctl_restore: false,
             defer_cleanup_to_systemd,
         }
     }
@@ -126,6 +128,11 @@ impl RoutingEngine {
         let mut engine = Self::new(port, direct_iface, remote_iface, exclude_subnets);
         engine.preserve_ip_forward = preserve_ip_forward;
         engine
+    }
+
+    /// Overrides the persisted forwarding-preservation policy for an explicit rollback request.
+    pub fn force_sysctl_restore(&mut self) {
+        self.force_sysctl_restore = true;
     }
 
     /// Sets up transparent proxy rules using nftables TPROXY with pre-validation and rollback tracking.
@@ -272,7 +279,7 @@ impl RoutingEngine {
             );
         }
 
-        // 5. Step 1: Apply nftables tables (IPv4 and IPv6)
+        // 5. Step 1: Apply IPv4 rules and the selective IPv6 fail-closed rules.
         let full_rules = format!(
             "{}\n{}",
             self.generate_nft_rules(),
@@ -553,16 +560,14 @@ impl RoutingEngine {
         }
     }
 
-    /// Generates structured nftables rules for IPv6.
+    /// Generates the IPv6 safety rules. IPv6 is not proxied: forwarded and
+    /// locally generated web traffic is rejected, while other IPv6 traffic is
+    /// left to the host's existing forwarding policy.
     pub fn generate_nft6_rules(&self) -> String {
         r#"table ip6 dflux6 {
     chain prerouting {
         type filter hook prerouting priority mangle; policy accept;
         tcp dport { 80, 443 } reject
-    }
-    chain forward {
-        type filter hook forward priority filter; policy drop;
-        reject with icmpv6 type admin-prohibited
     }
     chain output {
         type filter hook output priority mangle; policy accept;
@@ -825,7 +830,8 @@ impl RoutingEngine {
 
         // Step 4: Restore sysctls if previously recorded
         if let Some(ref st) = loaded_state {
-            let should_preserve = self.preserve_ip_forward || st.preserve_ip_forward;
+            let should_preserve =
+                should_preserve_ip_forward(self.force_sysctl_restore, st.preserve_ip_forward);
             if should_preserve && (!st.direct_interface.trim().is_empty() || network_state_active) {
                 if let Err(error) =
                     Self::write_sysctl("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward", "1")
@@ -914,7 +920,8 @@ impl RoutingEngine {
                     "Restore net.netfilter.nf_conntrack_udp_timeout_stream: {error}"
                 ));
             }
-        } else if self.preserve_ip_forward
+        } else if !self.force_sysctl_restore
+            && self.preserve_ip_forward
             && !direct_iface.trim().is_empty()
             && direct_iface != "lo"
             && let Err(error) =
@@ -1261,6 +1268,10 @@ fn nft_exclusion_set(rule: &str) -> Option<Vec<String>> {
 }
 
 /// Opens the fixed lock filename relative to the already validated directory descriptor.
+fn should_preserve_ip_forward(force_restore: bool, persisted_policy: bool) -> bool {
+    persisted_policy && !force_restore
+}
+
 fn open_lockfile_at(dir_fd: RawFd) -> RawFd {
     let lock_name = std::ffi::CString::new("dflux.lock").expect("static lock filename");
     unsafe {
@@ -1312,6 +1323,13 @@ mod lockfile_tests {
 
     fn engine(dir: &Path) -> RoutingEngine {
         RoutingEngine::new_with_run_dir(12345, "lo".into(), None, "127.0.0.0/8".into(), dir.into())
+    }
+
+    #[test]
+    fn explicit_restore_overrides_persisted_forwarding_preservation() {
+        assert!(should_preserve_ip_forward(false, true));
+        assert!(!should_preserve_ip_forward(true, true));
+        assert!(!should_preserve_ip_forward(false, false));
     }
 
     #[test]

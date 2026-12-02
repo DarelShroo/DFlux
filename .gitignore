@@ -1,1 +1,58 @@
-/target
+# Rust and Cargo build outputs
+target/
+/out/
+/dist/
+
+# Generated benchmark and coverage output
+/criterion/
+/coverage/
+/lcov.info
+/junit.xml
+/test-results/
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+*.gcov
+
+# Runtime data, logs, and temporary files
+events.jsonl
+events.jsonl.*
+*.log
+*.log.*
+*.pid
+*.sock
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+*.rej
+
+# Local environment and private credentials
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ecdsa
+id_ed25519
+
+# Local IDE configuration
+/.idea/
+
+# Operating-system metadata
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Local tool caches
+.cache/

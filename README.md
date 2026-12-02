@@ -5,16 +5,15 @@ it intercepts IPv4 TCP traffic on ports 80/443 and chooses DIRECT or REMOTE
 egress using network probes. The remote tunnel is managed by the operating
 system; DFlux only receives the tunnel interface name.
 
-**Important:** IPv6 gateway forwarding is not implemented. The shipped
-`enforce` configuration rejects IPv6 web traffic and drops forwarded IPv6
-traffic. Do not deploy it on a dual-stack gateway that depends on IPv6
-forwarding. Review [NETWORKING](docs/NETWORKING.md) and
-[RELIABILITY](docs/RELIABILITY.md).
+**IPv6:** DFlux does not proxy IPv6. In `enforce`, TCP ports 80/443 are
+rejected for forwarded and locally generated traffic to avoid bypassing the
+route policy. Other forwarded IPv6 traffic is left to the host firewall and
+routing policy. Review [NETWORKING](docs/NETWORKING.md) before deployment.
 
 ## Quick start
 
 ```bash
-cargo build --release
+cargo build --locked --release
 sudo target/release/dflux mode enforce --direct-iface eth0
 ```
 
@@ -58,16 +57,15 @@ DFlux es un gateway transparente de egress para Linux escrito en Rust. En modo
 salida `DIRECT` o `REMOTE` mediante sondeos de red. El túnel remoto, si se usa,
 lo administra el sistema operativo: DFlux solo recibe el nombre de su interfaz.
 
-**Estado importante:** el soporte de gateway IPv6 no está implementado. La
-configuración actual de `enforce` rechaza tráfico web IPv6 y su cadena IPv6 de
-forward tiene política `drop`; no despliegues el modo enforce en un gateway
-dual-stack si necesitas mantener el forwarding IPv6. Consulta
-[NETWORKING](docs/NETWORKING.md) y [RELIABILITY](docs/RELIABILITY.md).
+**IPv6:** DFlux no proxifica IPv6. En `enforce`, se rechaza TCP 80/443
+reenviado o generado localmente para evitar eludir la política de rutas. El
+resto del forwarding IPv6 queda bajo las reglas y rutas del host. Revisa
+[NETWORKING](docs/NETWORKING.md) antes del despliegue.
 
 ## Inicio rápido
 
 ```bash
-cargo build --release
+cargo build --locked --release
 sudo target/release/dflux mode enforce --direct-iface eth0
 ```
 

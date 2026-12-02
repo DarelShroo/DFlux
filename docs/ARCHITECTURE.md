@@ -18,8 +18,9 @@ policy-routing, sysctls, persisted state, locking, and rollback.
 - `src/outbound/` and `src/egress/`: isolated DIRECT/REMOTE connections.
 - `src/observability.rs`, `src/telemetry/`, `src/systemd_notify.rs`: events and lifecycle.
 
-Only IPv4 TCP ports 80 and 443 are explicitly handled by enforce. IPv6
-forwarding is currently unsupported and can be blocked by the shipped rules.
+Only IPv4 TCP ports 80 and 443 are proxied by enforce. IPv6 TCP ports 80/443
+are explicitly rejected; the IPv6 table has no `forward` base chain, so other
+forwarded IPv6 traffic follows the host firewall and routing policy.
 
 ---
 
@@ -34,15 +35,15 @@ Puntos de entrada: `src/main.rs`, `src/cli.rs`, `src/config.rs`.
 |---|---|---|
 | CLI y arranque | `main.rs`, `cli.rs` | Carga `.env`, crea tracing/observabilidad, prepara config y despacha comandos. |
 | Configuración | `config.rs` | Lee variables de entorno, detecta interfaz, valida interfaces y CIDR. No hay subcomando CLI para cargar JSON. |
-| Routing | `routing/mod.rs` | nftables IPv4/IPv6, `ip rule`/ruta local IPv4, sysctls, estado `/run/dflux`, exclusión mutua y rollback. |
+| Routing | `routing/mod.rs` | Captura IPv4, rechazo IPv6 selectivo de web, `ip rule`/ruta local IPv4, sysctls, estado `/run/dflux`, exclusión mutua y rollback. |
 | Gateway | `gateway/mod.rs` | Listener TCP transparente; destino original, inspección, selección de ruta y streaming. |
 | Proxy | `proxy/mod.rs` | Listener `127.0.0.1`, parseo HTTP CONNECT y selección forzada a DIRECT en observe. |
 | Inspector | `gateway/inspector.rs` | Peek acotado de HTTP Host o TLS SNI; no consume bytes de la conexión. |
-| Decisión y estado | `probes/mod.rs`, `state/mod.rs` | Sondeos direct-first, decisión por hostname, TTL, single-flight y fallos. |
-| DNS y TLS | `probes/dns.rs`, `probes/tls.rs` | DoH A con caché por política y TLS de validación para sondeos. |
+| Decisión y estado | `probes/mod.rs`, `state/mod.rs` | Sondeos direct-first, decisión por hostname/puerto, caché FIFO acotada, single-flight cancelable y fallos. |
+| DNS y TLS | `probes/dns.rs`, `probes/tls.rs` | DoH A con TTL de A/CNAME, caché por política acotada y TLS de validación para sondeos. |
 | Egress de aplicación | `egress/mod.rs`, `outbound/mod.rs` | Selección DIRECT/REMOTE; `SO_MARK` y `SO_BINDTODEVICE` obligatorios en conexiones salientes. |
 | Recursos y señales | `gateway/copy.rs`, `telemetry/metrics.rs`, `systemd_notify.rs` | Copia full-duplex con timeouts, límites/contadores y notify/watchdog. |
-| Eventos | `observability.rs` | Buffer acotado, JSONL opcional, rotación y exportación diagnóstica. |
+| Eventos | `observability.rs` | Buffer y cola de disco acotados, worker JSONL, rotación y exportación diagnóstica. |
 
 `Cargo.toml` define Rust 2024. Las dependencias principales son Tokio, Clap,
 rustls/tokio-rustls, Hickory DNS wire-format, serde/serde_json, tracing, libc y
@@ -88,11 +89,17 @@ Detalles de captura, fallback y reglas efectivas: [NETWORKING.md](NETWORKING.md)
 - Solo se administra explícitamente TCP IPv4 web (puertos 80/443). UDP, ICMP y
   otros puertos no reciben decisión por hostname; IPv4 forwarding/NAT depende
   de las reglas del host.
-- La tabla `ip6 dflux6` actualmente rechaza TCP web y define `forward policy
-  drop`; véase [RELIABILITY.md](RELIABILITY.md).
+- La tabla `ip6 dflux6` rechaza TCP web, sin definir una cadena `forward`; el
+  tráfico IPv6 restante sigue las políticas del host.
+- Las decisiones en memoria distinguen el puerto. La caché de rutas admite
+  hasta 5 000 claves y la caché DNS hasta 2 000 entradas por política; las
+  respuestas DNS usan el menor TTL de la cadena CNAME y sus A records, con un
+  máximo de 300 segundos.
+- La cola de persistencia JSONL no bloquea a los productores async. Si se llena
+  o falla el disco, la métrica `dropped_disk_events` registra la pérdida.
 - `observe` procesa solicitudes `CONNECT`, no solicitudes HTTP ordinarias.
 - El gateway solo posee decisiones/cache en memoria; no hay API de control
   remoto ni endpoint de métricas.
-- `GatewayConfig` contiene campos que no afectan el runtime actual:
-  `enable_transparent` y `connect_timeout_secs`; sus variables no deben
-  presentarse como controles efectivos. Véase [CONFIGURATION.md](CONFIGURATION.md).
+- La admisión cuenta FDs ya abiertos y reserva capacidad antes de calcular el
+  máximo concurrente. Si no puede medir FDs o no hay capacidad segura, el modo
+  no inicia el listener.

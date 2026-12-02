@@ -29,9 +29,14 @@ pub async fn run_proxy_with_config(
     mode: String,
     egress_mgr: Arc<EgressManager>,
 ) -> Result<()> {
+    let max_conns = telemetry::calculate_safe_max_connections(config.max_connections);
+    if max_conns == 0 {
+        return Err(anyhow::anyhow!(
+            "no safe proxy connection capacity is available from the current FD and memory limits"
+        ));
+    }
     let addr = format!("127.0.0.1:{}", config.proxy_port);
     let listener = TcpListener::bind(&addr).await?;
-    let max_conns = telemetry::calculate_safe_max_connections(config.max_connections);
     println!(
         "DFlux proxy listening on {} (max connections: {}, idle timeout: {}s, half-close timeout: {}s)",
         addr, max_conns, config.tcp_idle_timeout_secs, config.half_close_timeout_secs
@@ -69,7 +74,7 @@ pub async fn run_proxy_with_config(
                     let duration_exhausted = start.elapsed();
 
                     eprintln!(
-                        "CRITICAL: Proxy EMFILE/ENFILE! Open FDs: {}/{}, consecutive: {}, duration: {:?}",
+                        "CRITICAL: Proxy EMFILE/ENFILE! Open FDs: {:?}/{}, consecutive: {}, duration: {:?}",
                         telemetry::get_open_fd_count(),
                         telemetry::get_fd_limits().0,
                         consecutive_emfile,
@@ -185,7 +190,7 @@ async fn handle_client(
     let eval_egress = egress_mgr.clone();
     let eval_host = host.clone();
     let decision = state_manager
-        .get_or_evaluate(&host, move || async move {
+        .get_or_evaluate(&host, port, move || async move {
             probes::evaluate_route(&eval_host, port, eval_egress).await
         })
         .await;
@@ -217,16 +222,16 @@ async fn handle_client(
     {
         Ok(stream) => stream,
         Err(ProxyConnectFailure::Resolve(e)) => {
-            state_manager.record_failure(&host).await;
+            state_manager.record_failure(&host, port).await;
             tracing::warn!("Proxy resolution failed for {}: {}", host, e);
             return Ok(());
         }
         Err(ProxyConnectFailure::EmptyResolution) => {
-            state_manager.record_failure(&host).await;
+            state_manager.record_failure(&host, port).await;
             return Ok(());
         }
         Err(ProxyConnectFailure::Connect(e)) => {
-            state_manager.record_failure(&host).await;
+            state_manager.record_failure(&host, port).await;
             return Err(e);
         }
     };
@@ -256,7 +261,7 @@ async fn handle_client(
     {
         Ok((_from_client, _from_server)) => Ok(()),
         Err(e) => {
-            state_manager.record_failure(&host).await;
+            state_manager.record_failure(&host, port).await;
             Err(e.into())
         }
     }

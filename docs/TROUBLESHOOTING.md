@@ -47,11 +47,17 @@ Comprueba también si las interfaces seleccionadas aparecen en
 | No hay IP / DoH falla | DNS es DoH por HTTPS a Cloudflare y Google, no resolver del sistema; verifica salida TCP/443 por la interfaz elegida, logs y timeout 2,5 s. |
 | Cliente HTTP no conecta en observe | Usa `CONNECT` con proxy `127.0.0.1:8080`; observe no acepta HTTP ordinario ni captura el host. |
 | Hostname no detectado | Revisa protocolo/SNI/Host y si la inspección terminó en `Timeout`, `Incomplete`, `Invalid` o `Unsupported`. El gateway usa IP original como fallback, si disponible. |
-| IPv6 del gateway deja de funcionar | Limitación conocida: tabla IPv6 de enforce tiene forward policy drop y rechaza TCP web. Detén enforce de forma controlada y comprueba la guía de [redes](NETWORKING.md). |
-| Conexiones rechazadas | `DFLUX_MAX_CONNECTIONS` se limita por FDs/memoria; inspecciona límites, métricas locales, journal y recursos del host. `diagnose` no consulta el proceso daemon. |
+| Tráfico IPv6 TCP 80/443 rechazado | `enforce` no proxyfica IPv6 y rechaza esos puertos. El resto del forwarding IPv6 sigue la política existente del host; consulta [redes](NETWORKING.md). |
+| Conexiones rechazadas | `DFLUX_MAX_CONNECTIONS` se limita por FDs actualmente abiertos, reserva, memoria y el límite interno. Si no puede medir FDs o no queda capacidad segura, el listener no arranca. `diagnose` no consulta el proceso daemon. |
 | DFlux no arranca por conflicto | Revisa state, `nft list table`, `ip rule show pref 32000` y tabla 100. No borres reglas de terceros. Si existe state antiguo, confirma PID y propiedad antes de recuperar. |
 | Rules persisten después de fallo | Con systemd, inspecciona `ExecStopPost` y journal; si el daemon ya terminó, corre rollback manual y examina `/run/dflux/state.json`. Si rollback reporta error, conserva state para reintento/investigación. |
-| `--restore-sysctls` no restaura forwarding | Limitación de implementación: state puede persistir `preserve_ip_forward=true` y prevalecer sobre el flag. Comprueba manualmente `net.ipv4.ip_forward`; no lo cambies si la LAN lo necesita. |
+| `--restore-sysctls` cambia forwarding | El flag fuerza restaurar el valor registrado de `net.ipv4.ip_forward`, incluso si state pidió preservarlo. Confirma antes si la LAN depende de forwarding; sin el flag se respeta la política persistida. |
+
+Si el daemon muere abruptamente, nuevas conexiones IPv4 TCP 80/443 pueden
+fallar hasta que `ExecStopPost` complete rollback. No se aplica un bypass
+DIRECT mientras siga activa la captura, porque no conserva decisiones REMOTE.
+Si rollback falla, sigue el procedimiento de recuperación en
+[DEPLOYMENT.md](DEPLOYMENT.md) y conserva el state file.
 
 ## Diagnóstico de eventos
 

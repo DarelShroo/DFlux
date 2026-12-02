@@ -7,6 +7,7 @@ use dflux::routing::RoutingEngine;
 use dflux::state::StateManager;
 use dflux::{gateway, probes, proxy, systemd_notify, telemetry};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -19,6 +20,12 @@ async fn main() -> anyhow::Result<()> {
         observability::ObserverConfig::default(),
     ));
 
+    let result = run_cli().await;
+    flush_observability();
+    result
+}
+
+async fn run_cli() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match &cli.command {
@@ -155,6 +162,11 @@ async fn main() -> anyhow::Result<()> {
                 );
                 // Prove the transparent listener can bind before changing host routing state.
                 let gateway_listener = gateway::bind_gateway(config.gateway.port).await?;
+                if telemetry::calculate_safe_max_connections(config.gateway.max_connections) == 0 {
+                    return Err(anyhow::anyhow!(
+                        "no safe gateway connection capacity is available from the current FD and memory limits"
+                    ));
+                }
                 let mut routing_engine = RoutingEngine::with_preserve_forwarding(
                     config.gateway.port,
                     config.egress.direct_interface.clone(),
@@ -210,7 +222,9 @@ async fn main() -> anyhow::Result<()> {
                 None,
                 config.gateway.exclude_subnets,
             );
-            routing_engine.preserve_ip_forward = !*restore_sysctls;
+            if *restore_sysctls {
+                routing_engine.force_sysctl_restore();
+            }
             routing_engine.stop()?;
         }
         Commands::Diagnose { export, metrics } => {
@@ -219,9 +233,15 @@ async fn main() -> anyhow::Result<()> {
             let snap = telemetry::global_metrics().snapshot();
             if *metrics || export.is_none() {
                 println!("=== DFlux Gateway & Resource Metrics ===");
+                let open_fds = snap
+                    .open_fds
+                    .map_or_else(|| "unavailable".to_string(), |count| count.to_string());
+                let fd_utilization = snap
+                    .fd_utilization_pct
+                    .map_or_else(|| "unavailable".to_string(), |pct| format!("{pct:.1}"));
                 println!(
-                    "  Open FDs:             {} (soft limit: {}, hard limit: {}, {:.1}% used)",
-                    snap.open_fds, snap.soft_fd_limit, snap.hard_fd_limit, snap.fd_utilization_pct
+                    "  Open FDs:             {} (soft limit: {}, hard limit: {}, {}% used)",
+                    open_fds, snap.soft_fd_limit, snap.hard_fd_limit, fd_utilization
                 );
                 println!(
                     "  Resident memory:      {}",
@@ -263,16 +283,26 @@ async fn main() -> anyhow::Result<()> {
                     "metrics": snap,
                     "events": observer.snapshot(),
                     "dropped_events": observer.dropped_events(),
+                    "dropped_disk_events": observer.dropped_disk_events(),
                 });
                 std::fs::write(path, serde_json::to_string_pretty(&export_data)?)?;
                 println!("Diagnostic snapshot exported to {}", path.display());
             } else if !*metrics {
                 println!("Buffered events: {}", observer.snapshot().len());
                 println!("Dropped events: {}", observer.dropped_events());
+                println!("Dropped disk events: {}", observer.dropped_disk_events());
                 println!("{}", serde_json::to_string_pretty(&observer.snapshot())?);
             }
         }
     }
 
     Ok(())
+}
+
+fn flush_observability() {
+    if let Some(observer) = observability::Observer::global()
+        && !observer.flush(Duration::from_secs(2))
+    {
+        tracing::warn!("event writer did not flush before shutdown deadline");
+    }
 }

@@ -568,10 +568,6 @@ table ip6 dflux6 {
         type filter hook prerouting priority mangle; policy accept;
         tcp dport { 80, 443 } reject
     }
-    chain forward {
-        type filter hook forward priority filter; policy drop;
-        reject with icmpv6 type admin-prohibited
-    }
     chain output {
         type filter hook output priority mangle; policy accept;
         tcp dport { 80, 443 } reject
@@ -583,7 +579,15 @@ EOF
 nft list table ip dflux | grep "chain forward"
 nft list table ip dflux | grep "chain postrouting"
 nft list table ip dflux | grep "masquerade"
-nft list table ip6 dflux6 | grep "admin-prohibited"
+nft list table ip6 dflux6 | grep "tcp dport { 80, 443 } reject"
+if nft list table ip6 dflux6 | grep -q "chain forward"; then
+    echo "DFlux must not install a global IPv6 forward chain" >&2
+    exit 1
+fi
+if nft list table ip6 dflux6 | grep -q "policy drop"; then
+    echo "DFlux must not drop unrelated IPv6 forwarding" >&2
+    exit 1
+fi
 "#;
 
     let output = Command::new("unshare")

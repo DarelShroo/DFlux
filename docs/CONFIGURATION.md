@@ -17,8 +17,7 @@ dflux diagnose [--export PATH] [--metrics]
 
 Environment variables control interfaces, ports, exclusions, timeouts, limits,
 logging, and watchdog behavior. Invalid numeric values often fall back silently,
-so verification in the running configuration is required. Some fields in
-`GatewayConfig` are read or set but do not currently affect runtime behavior.
+so inspect `src/config.rs` when verifying which value was accepted.
 
 For exact variables and current limitations, see the Spanish section below.
 
@@ -42,24 +41,19 @@ directorio actual. En systemd se usa el `EnvironmentFile` de la unidad.
 | `DFLUX_EXCLUDE_SUBNETS` | `10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8` | Se valida como lista CIDR IPv4 y se inserta en reglas. |
 | `DFLUX_TCP_IDLE_TIMEOUT_SECS` | `120` | Sin tráfico en ambas direcciones. Debe ser >0. |
 | `DFLUX_HALF_CLOSE_TIMEOUT_SECS` | `15` | Gracia tras FIN en una dirección. Debe ser >0. |
-| `DFLUX_CONNECT_TIMEOUT_SECS` | Lee `4` si ausente o inválida. | **Sin efecto actual**: el conector usa constante global de 4 s. |
-| `DFLUX_MAX_CONNECTIONS` | Sin override. | Admisión limitada por el menor de FDs/memoria y 10 000. |
-| `DFLUX_PRESERVE_IP_FORWARD` | `true` | `false` solo con `0` o `false` (ignorando mayúsculas/minúsculas). Rollback CLI tiene una discrepancia descrita en DEPLOYMENT. |
+| `DFLUX_MAX_CONNECTIONS` | Sin override. | Entero >0; se limita por FDs actualmente abiertos, reserva de 128 FDs, memoria disponible y 10 000. Si no se puede medir FDs o el cálculo da cero, el listener no inicia. |
+| `DFLUX_PRESERVE_IP_FORWARD` | `true` | `false` solo con `0` o `false` (ignorando mayúsculas/minúsculas). `rollback --restore-sysctls` fuerza restaurar el valor registrado. |
 | `DFLUX_WATCHDOG_SECS` | `None`; fallback runtime a 15 s. | Systemd `WATCHDOG_USEC` prevalece si se define. |
 | `DFLUX_LOG_DIR` | Sin persistencia JSONL. | Directorio de eventos forenses. |
-| `DFLUX_LOG_BUFFER_CAPACITY` | `2048` eventos en memoria | Mínimo efectivo 1. |
+| `DFLUX_LOG_BUFFER_CAPACITY` | `2048` eventos en memoria y cola de disco | Mínimo efectivo 1. Los eventos que no se pueden persistir se cuentan. |
 | `DFLUX_LOG_MAX_FILE_BYTES` | `10 MiB` | Rotación de `events.jsonl`. |
 | `DFLUX_LOG_MAX_TOTAL_BYTES` | `100 MiB` | Se ajusta para no ser menor que el máximo de archivo. |
 
 Los valores numéricos mal formados normalmente caen silenciosamente al
 default; no asumas que una variable inválida fue aplicada. `DFLUX_TPROXY_PORT`
 y `DFLUX_PROXY_PORT` deben ser distintos en una instalación, aunque la
-validación no comprueba conflicto entre ellos.
-
-`GatewayConfig.enable_transparent` siempre se fija a `true` pero no gobierna
-ramas runtime. `DFLUX_CONNECT_TIMEOUT_SECS` se lee, aunque no alimenta el
-conector actual. No los documentes como opciones funcionales hasta que el
-código los aplique.
+validación no comprueba conflicto entre ellos. `DFLUX_MAX_CONNECTIONS=0` se
+rechaza; el valor efectivo puede ser menor que el configurado según recursos.
 
 ## CLI
 
@@ -74,7 +68,9 @@ dflux diagnose [--export PATH] [--metrics]
 - `probe` sondea una ruta; `compare` ejecuta DIRECT y REMOTE.
 - `mode observe` escucha proxy local. `mode enforce` altera estado de red.
 - `rollback` intenta recuperar recursos registrados; ejecutarlo solo después de
-  detener el servicio (y con especial cuidado respecto a sysctls).
+  detener el servicio. `--restore-sysctls` fuerza restaurar el valor registrado
+  de `net.ipv4.ip_forward`, incluso si el state guardó la política de preservar;
+  puede interrumpir el forwarding de una LAN.
 - `diagnose` muestra eventos almacenados accesibles por el proceso y/o escribe
   JSON; `--metrics` informa métricas del **proceso invocador**, no del daemon
   ya ejecutado. No es una API de monitorización remota.

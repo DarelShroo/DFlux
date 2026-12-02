@@ -88,6 +88,11 @@ pub async fn run_gateway_with_listener(
 ) -> Result<()> {
     let addr = listener.local_addr()?;
     let max_conns = telemetry::calculate_safe_max_connections(config.max_connections);
+    if max_conns == 0 {
+        return Err(anyhow::anyhow!(
+            "no safe gateway connection capacity is available from the current FD and memory limits"
+        ));
+    }
     println!(
         "DFlux Transparent Gateway listening on {} (max connections: {}, idle timeout: {}s, half-close timeout: {}s)",
         addr, max_conns, config.tcp_idle_timeout_secs, config.half_close_timeout_secs
@@ -117,13 +122,13 @@ pub async fn run_gateway_with_listener(
             _ = watchdog.tick() => {
                 let open_fds = telemetry::get_open_fd_count();
                 let (soft, _) = telemetry::get_fd_limits();
-                if soft == 0 || (open_fds as f64 / soft as f64) < 0.95 {
+                if open_fds.is_some_and(|open| soft > 0 && (open as f64 / soft as f64) < 0.95) {
                     systemd_notify::notify_watchdog();
                 } else {
                     tracing::warn!(
-                        open_fds,
+                        open_fds = ?open_fds,
                         soft,
-                        "Watchdog ping suppressed: critical FD saturation"
+                        "Watchdog ping suppressed: FD use is critical or unavailable"
                     );
                 }
                 continue;
@@ -187,7 +192,7 @@ pub async fn run_gateway_with_listener(
                     observability::emit(event);
 
                     eprintln!(
-                        "CRITICAL: Gateway EMFILE/ENFILE (os error {})! Open FDs: {}/{}, consecutive errors: {}, duration: {:?}",
+                        "CRITICAL: Gateway EMFILE/ENFILE (os error {})! Open FDs: {:?}/{}, consecutive errors: {}, duration: {:?}",
                         e.raw_os_error().unwrap_or(0),
                         open_fds,
                         soft,
@@ -352,7 +357,7 @@ async fn handle_gateway_client(
     let eval_egress = egress_mgr.clone();
     let eval_host = target_host.clone();
     let decision = state_manager
-        .get_or_evaluate(&target_host, move || async move {
+        .get_or_evaluate(&target_host, orig_port, move || async move {
             crate::probes::evaluate_route(&eval_host, orig_port, eval_egress).await
         })
         .await;
@@ -380,7 +385,7 @@ async fn handle_gateway_client(
     {
         Ok(stream) => stream,
         Err(error) => {
-            state_manager.record_failure(&target_host).await;
+            state_manager.record_failure(&target_host, orig_port).await;
             return Err(error);
         }
     };
@@ -391,7 +396,7 @@ async fn handle_gateway_client(
         "gateway route established");
     if used_remote && !enforce_remote {
         state_manager
-            .record_route_success(&target_host, Decision::Remote)
+            .record_route_success(&target_host, orig_port, Decision::Remote)
             .await;
     }
 
@@ -415,7 +420,7 @@ async fn handle_gateway_client(
     {
         Ok((_from_client, _from_server)) => Ok(()),
         Err(e) => {
-            state_manager.record_failure(&target_host).await;
+            state_manager.record_failure(&target_host, orig_port).await;
             Err(e.into())
         }
     }

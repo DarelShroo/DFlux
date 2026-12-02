@@ -13,10 +13,10 @@ falling back.
 Observe mode is a loopback HTTP `CONNECT` proxy that always forces DIRECT and
 does not modify host routing.
 
-**IPv6 limitation:** the shipped implementation rejects IPv6 web traffic and
-defines an IPv6 forward chain with policy `drop`. It can block all forwarded
-IPv6 traffic. Do not deploy enforce on a gateway where IPv6 forwarding must
-remain operational.
+**IPv6 limitation:** DFlux does not proxy IPv6. In enforce, TCP 80/443 is
+rejected for forwarded and locally generated traffic to keep it from bypassing
+the route policy. The DFlux IPv6 table has no `forward` chain; other IPv6
+forwarding remains governed by the host firewall and routes.
 
 ---
 
@@ -52,14 +52,17 @@ aplicación permanece cifrado y se copia como TCP passthrough.
 `probes::evaluate_route_detailed` prueba DIRECT primero (hasta 2 s). Si DIRECT
 no pasa, prueba REMOTE (hasta 2,5 s), cuando existe. Para 443 exige TLS/certificado
 válido; otros puertos del motor de probe exigen TCP. La decisión se almacena
-por hostname. El gateway resuelve de nuevo según la ruta elegida.
+por hostname y puerto. El gateway resuelve de nuevo según la ruta elegida.
 
 - DNS es DoH A (IPv4), hacia Cloudflare `1.1.1.1` y después Google `8.8.8.8`,
-  con TLS validado, presupuesto global 2,5 s y caché de 300 s separada para
-  DIRECT y REMOTE. No hay fallback al resolver del sistema. Los IP literales
-  se aceptan directamente.
+  con TLS validado y presupuesto global 2,5 s. La caché respeta el TTL mínimo
+  de los CNAME y A records usados, lo limita a 300 s y no conserva respuestas
+  con TTL cero. Mantiene DIRECT y REMOTE separados, hasta 2 000 entradas cada
+  una; permite hasta 2 000 búsquedas distintas en vuelo. No hay fallback al
+  resolver del sistema. Los IP literales se aceptan directamente.
 - La conexión saliente usa hasta 3 IP candidatas con presupuesto global fijo
-  de 4 s; primer intento limitado a 2 s. Aplica `SO_MARK=0x4446` y
+  de 4 s; primer intento limitado a 2 s. Los probes prueban hasta 3 IP dentro
+  del presupuesto total de la ruta (2 s DIRECT, 2,5 s REMOTE). Aplica `SO_MARK=0x4446` y
   `SO_BINDTODEVICE` antes de `connect`.
 - Un error de configuración/aislamiento no habilita fallback. Para una ruta
   DIRECT, un fallo recuperable de red puede probar REMOTE con resolución REMOTE
@@ -68,10 +71,11 @@ por hostname. El gateway resuelve de nuevo según la ruta elegida.
   DIRECT incluso cuando el probe no tuvo éxito; no significa que la conexión
   haya sido comprobada como saludable.
 
-`state/` comparte una evaluación por hostname en curso. El TTL base creado por
-el daemon es 1 800 s; resultados sanos se limitan a 300 s DIRECT y 120 s
-REMOTE. Las fallas se reevalúan con backoff exponencial. DNS y routing usan
-cachés distintas.
+`state/` comparte una evaluación por hostname/puerto en curso. El TTL base
+creado por el daemon es 1 800 s; resultados sanos se limitan a 300 s DIRECT y
+120 s REMOTE. Las fallas se reevalúan con backoff exponencial. La caché FIFO
+de rutas tiene un máximo estricto de 5 000 claves. DNS y routing usan cachés
+distintas.
 
 ## `observe`
 
@@ -81,14 +85,16 @@ REMOTE, emite una discrepancia. No instala reglas de red. El parser actual de
 authority usa separación simple por `:`, por lo que destinos IPv6 literales no
 están soportados de forma fiable.
 
-## IPv6: limitación de alto impacto
+## IPv6: sin proxy y con rechazo web fail-closed
 
-`generate_nft6_rules()` crea `table ip6 dflux6`, rechaza TCP 80/443 en
-PREROUTING y OUTPUT, y define una cadena base `forward` con política `drop`
-más `reject`. Esto puede bloquear **todo** forwarding IPv6, no solo conexiones
-proxy. No hay proxy TPROXY IPv6. Es una limitación implementada, no una
-garantía fail-open. En sistemas dual-stack que dependan de forwarding IPv6,
-no desplegar `enforce` hasta resolverlo y probar el comportamiento aislado.
+`generate_nft6_rules()` crea `table ip6 dflux6` y rechaza TCP 80/443 en
+PREROUTING y OUTPUT. No define una cadena base `forward`, por lo que las reglas
+de DFlux no descartan otro tráfico IPv6 reenviado. No hay proxy TPROXY IPv6:
+el rechazo web es intencionalmente fail-closed para evitar que una conexión
+que debería evaluarse o usar REMOTE salga directamente por IPv6. El resto del
+forwarding depende de las reglas y rutas del host. Esta política no garantiza
+que las conexiones web vuelvan a funcionar si el daemon falla antes del
+rollback.
 
 ## Evitar impacto en el host
 
